@@ -1,0 +1,293 @@
+"""A Simulated Duck speaking the Duck Protocol subset over HTTP + WebSocket.
+
+Doubles as the reference implementation for the in-house ducks (ADR 0001). It is strict where
+the real device is strict (unknown fields -> error, seq must increase, 150 ms input timeout) and
+models odometry error: the reported velocity is the gait's intent, the true motion slips.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import random
+import time
+
+from aiohttp import WSMsgType, web
+
+from ..geometry import Pose, advance, quat_from_yaw, wrap_angle
+
+INPUT_REQUIRED = {"type", "seq", "left_x", "left_y", "right_x", "right_y", "left_trigger",
+                  "right_trigger", "buttons", "active"}
+INPUT_OPTIONAL = {"head_stick", "mouth_held", "mouth_auto", "mouth_cancel"}
+INPUT_TIMEOUT_S = 0.15
+ENABLE_DELAY_S = 1.0
+
+
+class _Session:
+    def __init__(self, ws: web.WebSocketResponse, client: str):
+        self.ws = ws
+        self.client = client
+        self.last_seq = 0
+        self.sticks = (0.0, 0.0, 0.0)  # left_x, left_y, right_x
+        self.last_input_t = -math.inf
+        self.active = False
+        self.last_controls: dict | None = None
+
+    def armed(self, now: float) -> bool:
+        return self.active and now - self.last_input_t < INPUT_TIMEOUT_S
+
+
+class SimDuck:
+    def __init__(self, name: str, start_pose: Pose, port: int, host: str = "127.0.0.1",
+                 seed: int | None = 0, realistic: bool = True, status_hz: float = 20.0):
+        self.name = name
+        self.host = host
+        self.port = port
+        self.status_hz = status_hz
+        rng = random.Random(seed)
+        self.rng = rng
+        self.realistic = realistic
+        self.true_pose = start_pose
+        self.vel = [0.0, 0.0, 0.0]  # gait's body velocity: forward, left, CCW
+        # how much of the intended motion actually happens (slip), per axis
+        self.efficiency = ((rng.uniform(0.85, 0.97), rng.uniform(0.80, 0.95), rng.uniform(0.90, 1.0))
+                           if realistic else (1.0, 1.0, 1.0))
+        self.imu_yaw_offset = rng.uniform(-math.pi, math.pi) if realistic else 0.0
+        self.imu_drift_rad_s = 0.0003 if realistic else 0.0
+        self.speed = {"linear_speed": 0.10, "turn_speed": 0.30}
+        self.motion_enabled = False
+        self.motion_homed = False
+        self.healthy = True
+        self.fallen = False
+        self.battery_percent = 80.0
+        self.owner: _Session | None = None
+        self.sessions: set[_Session] = set()
+        self._runner: web.AppRunner | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._enable_at: float | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+    async def start(self) -> None:
+        app = web.Application()
+        app.add_routes([
+            web.get("/health", self._health),
+            web.get("/capabilities", self._capabilities),
+            web.get("/control", self._control),
+        ])
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, self.host, self.port).start()
+        self._tasks = [asyncio.create_task(self._physics()), asyncio.create_task(self._publisher())]
+
+    async def stop(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        for s in list(self.sessions):
+            await s.ws.close()
+        if self._runner is not None:
+            await self._runner.cleanup()
+
+    # ------------------------------------------------------------------ HTTP
+    async def _health(self, _req):
+        return web.json_response({"ready": True, "version": "sim-0.2.0"})
+
+    async def _capabilities(self, _req):
+        return web.json_response({"tof_enabled": False, "head_imu_enabled": False})
+
+    # ------------------------------------------------------------------ state views
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    def _controls_for(self, s: _Session) -> dict:
+        owner = self.owner
+        return {
+            "mode": "drive", "human_connected": True, "armed": s.armed(self._now()),
+            "control_owned": owner is s,
+            "control_owner": owner.client if owner else None,
+            "human_owner": owner.client if owner else None,
+            "human_busy": False,
+            "linear_speed": self.speed["linear_speed"], "turn_speed": self.speed["turn_speed"],
+            "obstacle": {"enabled": False, "threshold_mm": 500, "clear_delay_ms": 200},
+        }
+
+    def _imu_yaw(self) -> float:
+        return wrap_angle(self.true_pose.theta + self.imu_yaw_offset)
+
+    def _status(self) -> dict:
+        noise = (lambda: self.rng.gauss(0, 0.002)) if self.realistic else (lambda: 0.0)
+        return {
+            "robotd_connected": True, "healthy": self.healthy, "health_degraded": False,
+            "motion_enabled": self.motion_enabled, "motion_homed": self.motion_homed,
+            "rest_phase": "idle", "robot_mode": "walk", "policy": "sim",
+            "fallen": self.fallen, "limp": False,
+            "battery_volts": round(7.0 + 1.4 * self.battery_percent / 100, 2),
+            "battery_percent": round(self.battery_percent),
+            "skills": [],
+            "current_velocity": [self.vel[0] + noise(), self.vel[1] + noise(), self.vel[2] + noise()],
+            "imu_gyro": [0.0, 0.0, self.vel[2] * self.efficiency[2]],
+            "imu_quat": quat_from_yaw(self._imu_yaw()),
+        }
+
+    async def _send(self, s: _Session, msg: dict) -> None:
+        if not s.ws.closed:
+            try:
+                await s.ws.send_str(json.dumps(msg, ensure_ascii=False))
+            except ConnectionError:
+                pass
+
+    async def _push_controls(self, s: _Session, force: bool = False) -> None:
+        c = self._controls_for(s)
+        if force or c != s.last_controls:
+            s.last_controls = c
+            await self._send(s, {"type": "controls", "controls": c})
+
+    # ------------------------------------------------------------------ loops
+    async def _physics(self) -> None:
+        tau = 0.15
+        last = self._now()
+        while True:
+            await asyncio.sleep(0.01)
+            now = self._now()
+            dt, last = now - last, now  # real elapsed time: sleep overshoots, sim time must not lag
+            if self._enable_at is not None and now >= self._enable_at:
+                self.motion_enabled = self.motion_homed = True
+                self._enable_at = None
+            target = (0.0, 0.0, 0.0)
+            s = self.owner
+            if s is not None and s.armed(now) and self.motion_enabled and not self.fallen:
+                lx, ly, rx = s.sticks
+                lin, turn = self.speed["linear_speed"], self.speed["turn_speed"]
+                target = (ly * lin, -lx * lin, -rx * turn)  # +left_x = right, +right_x = turn right
+            k = min(1.0, dt / tau)
+            self.vel = [v + (t - v) * k for v, t in zip(self.vel, target)]
+            e = self.efficiency
+            self.true_pose = advance(self.true_pose, self.vel[0] * e[0], self.vel[1] * e[1],
+                                     self.vel[2] * e[2], dt)
+            self.imu_yaw_offset += self.imu_drift_rad_s * dt
+            self.battery_percent = max(0.0, self.battery_percent - dt * 0.001)
+
+    async def _publisher(self) -> None:
+        period = 1.0 / self.status_hz
+        while True:
+            await asyncio.sleep(period)
+            msg = {"type": "status", "status": self._status()}
+            for s in list(self.sessions):
+                await self._push_controls(s)
+                await self._send(s, msg)
+
+    # ------------------------------------------------------------------ /control
+    async def _control(self, req: web.Request):
+        ws = web.WebSocketResponse(heartbeat=0.5)
+        await ws.prepare(req)
+        s = _Session(ws, req.query.get("client", "app"))
+        self.sessions.add(s)
+        s.last_controls = self._controls_for(s)
+        await self._send(s, {"type": "lease", "vision_token": f"sim-{id(s):x}",
+                             "controls": s.last_controls, "head_home_pitch_raw": 1820,
+                             "mouth_sound_clips": []})
+        await self._send(s, {"type": "status", "status": self._status()})
+        try:
+            async for raw in ws:
+                if raw.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    msg = json.loads(raw.data)
+                except ValueError:
+                    await self._error(s, "JSON 格式無效")
+                    continue
+                if not isinstance(msg, dict):
+                    await self._error(s, "訊息必須是 JSON 物件")
+                    continue
+                await self._dispatch(s, msg)
+        finally:
+            self.sessions.discard(s)
+            if self.owner is s:
+                self.owner = None
+        return ws
+
+    async def _error(self, s: _Session, message: str) -> None:
+        await self._send(s, {"type": "error", "message": message})
+
+    async def _dispatch(self, s: _Session, msg: dict) -> None:
+        kind = msg.get("type")
+        if kind == "input":
+            await self._on_input(s, msg)
+        elif kind == "action":
+            await self._on_action(s, msg)
+        elif kind == "set_speed":
+            await self._on_set_speed(s, msg)
+        else:
+            await self._error(s, f"不支援的訊息類型：{kind}")
+
+    async def _on_input(self, s: _Session, msg: dict) -> None:
+        keys = set(msg)
+        missing, extra = INPUT_REQUIRED - keys, keys - INPUT_REQUIRED - INPUT_OPTIONAL
+        if missing or extra:
+            await self._error(s, f"input 欄位無效：缺少 {sorted(missing)}，多出 {sorted(extra)}")
+            return
+        axes = [msg[k] for k in ("left_x", "left_y", "right_x", "right_y")]
+        if not all(isinstance(v, (int, float)) and -1 <= v <= 1 for v in axes):
+            await self._error(s, "搖桿值超出 [-1,1]")
+            return
+        seq = msg["seq"]
+        if not isinstance(seq, int) or seq <= s.last_seq:
+            return  # duplicate or rewound seq: dropped silently, as on the device
+        s.last_seq = seq
+        s.active = msg["active"] is True
+        s.sticks = (float(msg["left_x"]), float(msg["left_y"]), float(msg["right_x"]))
+        s.last_input_t = self._now()
+
+    async def _on_action(self, s: _Session, msg: dict) -> None:
+        if set(msg) - {"type", "name", "request_id"} or not isinstance(msg.get("name"), str):
+            await self._error(s, "action 欄位無效")
+            return
+        name = msg["name"]
+        accepted, reason = False, None
+        if name == "manual_prepare_drive":
+            if not s.armed(self._now()):
+                reason = "輸入未就緒"
+            elif self.owner is not None and self.owner is not s:
+                reason = "其他控制來源占用中"
+            elif not self.healthy:
+                reason = "設備未通過健康檢查"
+            else:
+                self.owner = s
+                if not self.motion_enabled:
+                    self._enable_at = self._now() + ENABLE_DELAY_S
+                accepted, reason = True, "enabled — driving"
+        elif name == "stop":
+            self.owner = None
+            accepted = True
+        elif name == "center_head":
+            accepted = self.owner is s
+            reason = None if accepted else "運動控制未就緒"
+        elif name == "drive_mode":
+            await self._push_controls(s, force=True)
+            return
+        else:
+            reason = f"模擬鴨子不支援 {name}"
+        result = {"type": "action_result", "name": name, "accepted": accepted, "reason": reason}
+        if "request_id" in msg:
+            result["request_id"] = msg["request_id"]
+        await self._send(s, result)
+        for other in list(self.sessions):
+            await self._push_controls(other)
+
+    async def _on_set_speed(self, s: _Session, msg: dict) -> None:
+        if set(msg) != {"type", "linear_speed", "turn_speed"}:
+            await self._error(s, "set_speed 需要 linear_speed 與 turn_speed")
+            return
+        lin, turn = msg["linear_speed"], msg["turn_speed"]
+        if not (isinstance(lin, (int, float)) and 0 <= lin <= 0.30
+                and isinstance(turn, (int, float)) and 0 <= turn <= 1.0):
+            await self._error(s, "速度超出範圍")
+            return
+        if self.owner is not None and self.owner is not s:
+            await self._error(s, "其他會話占用控制權")
+            return
+        self.speed = {"linear_speed": float(lin), "turn_speed": float(turn)}
+        for other in list(self.sessions):
+            await self._push_controls(other, force=other is s)

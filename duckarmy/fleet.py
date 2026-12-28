@@ -1,0 +1,195 @@
+"""All Ducks together: Stop All, the Arena Boundary, and Test Maneuver bookkeeping."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import uuid
+
+from .config import SystemConfig
+from .driver import DriverError, DuckDriver
+from .geometry import Pose, body_to_map, wrap_angle
+from .maneuvers import MANEUVERS, run_maneuver
+from .protocol import BodyVelocity
+from .recorder import NullRecorder, Recorder
+
+
+class FleetError(Exception):
+    pass
+
+
+class Fleet:
+    def __init__(self, cfg: SystemConfig, recorder: Recorder | None = None):
+        self.cfg = cfg
+        self.recorder = recorder or NullRecorder()
+        self.drivers: dict[str, DuckDriver] = {}
+        for dc in cfg.ducks:
+            drv = DuckDriver(dc, self.recorder)
+            drv.guard = self._guard
+            drv.on_pose = self._on_pose
+            self.drivers[dc.name] = drv
+        self._out_of_bounds = {name: False for name in self.drivers}
+        self._maneuvers: dict[str, asyncio.Task] = {}
+        self.runs: dict[str, dict] = {}  # run_id -> maneuver result (+ measurement)
+        self.last_run: dict[str, str] = {}  # duck -> run_id
+        self._tasks: list[asyncio.Task] = []
+        self._bg: set[asyncio.Task] = set()
+
+    # ------------------------------------------------------------------ lifecycle
+    async def start(self) -> None:
+        for drv in self.drivers.values():
+            self._tasks.append(asyncio.create_task(drv.run(), name=f"duck-{drv.name}"))
+
+    async def close(self) -> None:
+        try:
+            await asyncio.wait_for(self.stop_all(), 3)
+        except asyncio.TimeoutError:
+            pass
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self.recorder.close()
+
+    def driver(self, name: str) -> DuckDriver:
+        try:
+            return self.drivers[name]
+        except KeyError:
+            raise FleetError(f"沒有這隻鴨子：{name}") from None
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    # ------------------------------------------------------------------ commands
+    async def arm(self, name: str) -> None:
+        await self.driver(name).arm()
+
+    async def stop(self, name: str) -> bool:
+        await self._cancel_maneuver(name)
+        return await self.driver(name).stop()
+
+    async def stop_all(self) -> dict[str, bool]:
+        for name in list(self._maneuvers):
+            await self._cancel_maneuver(name)
+        names = list(self.drivers)
+        results = await asyncio.gather(*(self.drivers[n].stop() for n in names),
+                                       return_exceptions=True)
+        return {n: (r is True) for n, r in zip(names, results)}
+
+    def teleop(self, name: str, cmd: BodyVelocity) -> None:
+        drv = self.driver(name)
+        if name in self._maneuvers:
+            raise FleetError("測試動作執行中，遙控已停用")
+        drv.set_command(cmd)
+
+    def reset_pose(self, name: str, pose: Pose | None = None) -> None:
+        drv = self.driver(name)
+        drv.reset_pose(pose)
+        p = drv.pose
+        self._out_of_bounds[name] = not self.cfg.arena.inside_boundary(p.x, p.y)
+
+    # ------------------------------------------------------------------ test maneuvers
+    def start_maneuver(self, name: str, maneuver: str) -> str:
+        drv = self.driver(name)
+        if maneuver not in MANEUVERS:
+            raise FleetError(f"未知的測試動作：{maneuver}")
+        if name in self._maneuvers:
+            raise FleetError("已有測試動作在執行")
+        if not drv.can_move:
+            raise FleetError("尚未啟動，無法執行測試動作")
+        run_id = uuid.uuid4().hex[:8]
+        task = asyncio.create_task(self._run(name, maneuver, run_id))
+        self._maneuvers[name] = task
+        return run_id
+
+    async def _run(self, name: str, maneuver: str, run_id: str) -> None:
+        drv = self.drivers[name]
+        drv.event(f"開始測試動作：{MANEUVERS[maneuver].label}")
+        try:
+            result = await run_maneuver(drv, MANEUVERS[maneuver])
+        except asyncio.CancelledError:
+            drv.event("測試動作已中止")
+            raise
+        except DriverError as exc:
+            drv.event(f"測試動作失敗：{exc}")
+            return
+        finally:
+            drv.clear_command()
+            self._maneuvers.pop(name, None)
+        result.update({"run_id": run_id, "duck": name, "measured_end": None})
+        self.runs[run_id] = result
+        self.last_run[name] = run_id
+        self.recorder.calibration({"kind": "maneuver", **result})
+        drv.event("測試動作完成，請量測實際終點")
+
+    async def _cancel_maneuver(self, name: str) -> None:
+        task = self._maneuvers.get(name)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def record_measurement(self, run_id: str, measured: Pose) -> dict:
+        """Store the tape-measured end pose and the dead-reckoning error against it."""
+        run = self.runs.get(run_id)
+        if run is None:
+            raise FleetError(f"找不到測試紀錄：{run_id}")
+        est, ideal = run["estimated_end"], run["ideal_end"]
+
+        def err(p: dict) -> dict:
+            dx, dy = p["x"] - measured.x, p["y"] - measured.y
+            return {"dx": dx, "dy": dy, "dist": math.hypot(dx, dy),
+                    "dtheta_deg": math.degrees(wrap_angle(p["theta"] - measured.theta))}
+
+        run["measured_end"] = measured.to_dict()
+        run["estimate_error"] = err(est)  # what Dead Reckoning got wrong
+        run["command_error"] = err(ideal)  # how far the duck strayed from the open-loop ideal
+        self.recorder.calibration({"kind": "measurement", "run_id": run_id, "duck": run["duck"],
+                                   "maneuver": run["maneuver"], **{k: run[k] for k in
+                                   ("start", "ideal_end", "estimated_end", "measured_end",
+                                    "estimate_error", "command_error")}})
+        return run
+
+    # ------------------------------------------------------------------ arena boundary
+    def _on_pose(self, drv: DuckDriver) -> None:
+        p = drv.pose
+        outside = not self.cfg.arena.inside_boundary(p.x, p.y)
+        was_outside = self._out_of_bounds[drv.name]
+        self._out_of_bounds[drv.name] = outside
+        if outside and not was_outside:
+            drv.event("推算姿態越過場地邊界，自動停止")
+            drv.clear_command()
+            self._spawn(self.stop(drv.name))
+
+    def _guard(self, drv: DuckDriver, cmd: BodyVelocity) -> BodyVelocity:
+        """While outside the boundary, only allow commands that don't push further out."""
+        if not self._out_of_bounds[drv.name]:
+            return cmd
+        p, a = drv.pose, self.cfg.arena
+        m = a.boundary_margin
+        vxw, vyw = body_to_map(p.theta, cmd.vx, cmd.vy)
+        outward = ((p.x < m and vxw < 0) or (p.x > a.width - m and vxw > 0)
+                   or (p.y < m and vyw < 0) or (p.y > a.height - m and vyw > 0))
+        return BodyVelocity(0.0, 0.0, cmd.omega) if outward else cmd
+
+    # ------------------------------------------------------------------ view
+    def snapshot(self) -> dict:
+        ducks = []
+        for name, drv in self.drivers.items():
+            snap = drv.snapshot()
+            snap["out_of_bounds"] = self._out_of_bounds[name]
+            snap["maneuver_running"] = name in self._maneuvers
+            rid = self.last_run.get(name)
+            snap["last_run"] = self.runs.get(rid) if rid else None
+            ducks.append(snap)
+        return {"ducks": ducks}
+
+    def describe(self) -> dict:
+        a = self.cfg.arena
+        return {
+            "arena": {"width": a.width, "height": a.height, "boundary_margin": a.boundary_margin},
+            "maneuvers": [{"name": m.name, "label": m.label} for m in MANEUVERS.values()],
+            "ducks": [{"name": d.name, "model": d.model, "start_pose": d.start_pose.to_dict(),
+                       "linear_speed": d.linear_speed, "turn_speed": d.turn_speed}
+                      for d in self.cfg.ducks],
+        }

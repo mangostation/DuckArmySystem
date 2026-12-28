@@ -1,0 +1,33 @@
+# 3 隻模擬鴨子，用於無實機開發：python -m duckarmy demo --config config/sim.toml
+log_dir = "logs"
+
+[arena]
+width = 2.0            # m
+height = 2.0           # m
+boundary_margin = 0.10 # m，推算姿態越過此緩衝即自動停止
+
+[web]
+host = "127.0.0.1"     # 主控台沒有身分驗證，不要綁到公開網路
+port = 8000
+
+# start_pose = [x (m), y (m), θ (度)]；θ 以 +x 為 0、逆時針為正
+[[duck]]
+name = "wd1"
+model = "sim"
+host = "127.0.0.1"
+port = 18081
+start_pose = [0.4, 0.4, 90]
+
+[[duck]]
+name = "ih1"
+model = "sim"
+host = "127.0.0.1"
+port = 18082
+start_pose = [1.0, 0.4, 90]
+
+[[duck]]
+name = "ih2"
+model = "sim"
+host = "127.0.0.1"
+port = 18083
+start_pose = [1.6, 0.4, 90]

@@ -1,0 +1,118 @@
+"""System configuration, loaded from a TOML file (see config/*.toml)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
+from .geometry import Pose
+
+DUCK_MODELS = ("wonderduck", "inhouse", "sim")
+YAW_SOURCES = ("imu_quat", "velocity")
+
+
+@dataclass
+class DuckConfig:
+    name: str
+    model: str
+    host: str
+    start_pose: Pose
+    port: int = 8081
+    # set_speed limits: a full stick deflection is assumed to equal these speeds.
+    linear_speed: float = 0.10  # m/s, WonderDuck allows [0, 0.30]
+    turn_speed: float = 0.30  # rad/s, WonderDuck allows [0, 1.00]
+    # Stick sign calibration. left_x = lateral_stick_sign * vy / linear_speed,
+    # right_x = turn_stick_sign * omega / turn_speed. Defaults assume +stick means right.
+    lateral_stick_sign: float = -1.0
+    turn_stick_sign: float = -1.0
+    # Dead-reckoning calibration: multiplies status.current_velocity [forward, lateral, turn].
+    # Use a negative value if the duck reports that axis with the opposite sign.
+    velocity_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    yaw_source: str = "imu_quat"
+    center_head_on_arm: bool = False
+
+    @property
+    def control_url(self) -> str:
+        return f"ws://{self.host}:{self.port}/control?client=app"
+
+    @property
+    def http_base(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+
+@dataclass
+class ArenaConfig:
+    width: float = 2.0
+    height: float = 2.0
+    boundary_margin: float = 0.10
+
+    def inside_boundary(self, x: float, y: float) -> bool:
+        m = self.boundary_margin
+        return m <= x <= self.width - m and m <= y <= self.height - m
+
+
+@dataclass
+class WebConfig:
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+
+@dataclass
+class SystemConfig:
+    arena: ArenaConfig
+    web: WebConfig
+    ducks: list[DuckConfig] = field(default_factory=list)
+    log_dir: Path = Path("logs")
+
+    def duck(self, name: str) -> DuckConfig:
+        for d in self.ducks:
+            if d.name == name:
+                return d
+        raise KeyError(name)
+
+
+def _parse_pose(raw) -> Pose:
+    """start_pose = [x, y, theta_deg]  (degrees in the file, radians in code)."""
+    x, y, deg = raw
+    return Pose(float(x), float(y), math.radians(float(deg)))
+
+
+def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
+    arena = ArenaConfig(**data.get("arena", {}))
+    web = WebConfig(**data.get("web", {}))
+    ducks: list[DuckConfig] = []
+    for raw in data.get("duck", []):
+        raw = dict(raw)
+        raw["start_pose"] = _parse_pose(raw["start_pose"])
+        if "velocity_scale" in raw:
+            raw["velocity_scale"] = tuple(float(v) for v in raw["velocity_scale"])
+        duck = DuckConfig(**raw)
+        if duck.model not in DUCK_MODELS:
+            raise ValueError(f"duck {duck.name}: model must be one of {DUCK_MODELS}")
+        if duck.yaw_source not in YAW_SOURCES:
+            raise ValueError(f"duck {duck.name}: yaw_source must be one of {YAW_SOURCES}")
+        if not (0 < duck.linear_speed <= 0.30 and 0 < duck.turn_speed <= 1.0):
+            raise ValueError(f"duck {duck.name}: linear_speed (0,0.30], turn_speed (0,1.00]")
+        if not arena.inside_boundary(duck.start_pose.x, duck.start_pose.y):
+            raise ValueError(f"duck {duck.name}: start_pose is outside the arena boundary")
+        ducks.append(duck)
+    names = [d.name for d in ducks]
+    if len(set(names)) != len(names):
+        raise ValueError("duck names must be unique")
+    log_dir = Path(data.get("log_dir", "logs"))
+    if base_dir is not None and not log_dir.is_absolute():
+        log_dir = base_dir / log_dir
+    return SystemConfig(arena=arena, web=web, ducks=ducks, log_dir=log_dir)
+
+
+def load_config(path: str | Path) -> SystemConfig:
+    path = Path(path)
+    with path.open("rb") as f:
+        data = tomllib.load(f)
+    return parse_config(data)  # relative log_dir resolves against the working directory

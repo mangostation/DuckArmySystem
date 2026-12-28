@@ -1,0 +1,175 @@
+"""End-to-end: the Controller against Simulated Ducks over real sockets."""
+
+import asyncio
+import functools
+import math
+import socket
+
+import pytest
+
+from duckarmy.config import parse_config
+from duckarmy.fleet import Fleet, FleetError
+from duckarmy.geometry import Pose
+from duckarmy.protocol import BodyVelocity
+from duckarmy.sim import SimDuck
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run_async(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        asyncio.run(asyncio.wait_for(fn(*args, **kwargs), 30))
+    return wrapper
+
+
+async def wait_until(pred, timeout=5.0):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not pred():
+        if loop.time() > end:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.02)
+
+
+class Rig:
+    """N simulated ducks + a Fleet connected to them."""
+
+    def __init__(self, poses_deg, realistic=False, linear_speed=0.2, turn_speed=0.6, margin=0.1):
+        self.ports = [free_port() for _ in poses_deg]
+        data = {
+            "arena": {"width": 2.0, "height": 2.0, "boundary_margin": margin},
+            "duck": [{"name": f"d{i}", "model": "sim", "host": "127.0.0.1", "port": port,
+                      "start_pose": list(p), "linear_speed": linear_speed, "turn_speed": turn_speed}
+                     for i, (p, port) in enumerate(zip(poses_deg, self.ports))],
+        }
+        self.cfg = parse_config(data)
+        self.sims = [SimDuck(d.name, d.start_pose, d.port, seed=i, realistic=realistic)
+                     for i, d in enumerate(self.cfg.ducks)]
+        self.fleet = Fleet(self.cfg)
+
+    async def __aenter__(self):
+        for s in self.sims:
+            await s.start()
+        await self.fleet.start()
+        await wait_until(lambda: all(d.online for d in self.fleet.drivers.values()))
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.fleet.close()
+        for s in self.sims:
+            await s.stop()
+
+    def drv(self, i=0):
+        return self.fleet.drivers[f"d{i}"]
+
+
+async def drive(fleet, name, cmd, seconds):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while loop.time() < end:
+        try:
+            fleet.teleop(name, cmd)
+        except FleetError:
+            pass
+        await asyncio.sleep(0.05)
+
+
+@run_async
+async def test_three_ducks_arm_and_stop_all():
+    async with Rig([(0.4, 0.4, 90), (1.0, 0.4, 90), (1.6, 0.4, 90)]) as rig:
+        await asyncio.gather(*(rig.fleet.arm(n) for n in rig.fleet.drivers))
+        assert all(d.can_move for d in rig.fleet.drivers.values())
+        assert all(d.controls["linear_speed"] == 0.2 for d in rig.fleet.drivers.values())
+        result = await rig.fleet.stop_all()
+        assert result == {"d0": True, "d1": True, "d2": True}
+        await wait_until(lambda: not any(d.can_move for d in rig.fleet.drivers.values()))
+
+
+@run_async
+async def test_commands_are_neutral_until_armed():
+    async with Rig([(1.0, 1.0, 0)]) as rig:
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.5)
+        assert rig.sims[0].true_pose.x == pytest.approx(1.0, abs=1e-6)
+
+
+@run_async
+async def test_forward_and_turn_move_the_estimate_the_right_way():
+    async with Rig([(1.0, 0.5, 90)]) as rig:
+        await rig.fleet.arm("d0")
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 2.0)
+        await asyncio.sleep(0.5)
+        p, true = rig.drv().pose, rig.sims[0].true_pose
+        assert p.y - 0.5 == pytest.approx(0.4, abs=0.05)  # ~0.2 m/s * 2 s
+        assert abs(p.x - 1.0) < 0.01
+        assert math.hypot(p.x - true.x, p.y - true.y) < 0.02  # ideal sim: estimate == truth
+
+        await drive(rig.fleet, "d0", BodyVelocity(omega=0.6), 1.0)  # CCW
+        await asyncio.sleep(0.5)
+        assert rig.drv().pose.theta > math.pi / 2 + 0.4
+
+
+@run_async
+async def test_arena_boundary_stops_then_blocks_outward_motion():
+    async with Rig([(1.0, 0.25, -90)], margin=0.1) as rig:  # facing -y, 15 cm from the line
+        await rig.fleet.arm("d0")
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 2.0)
+        await wait_until(lambda: not rig.drv().can_move)
+        snap = rig.fleet.snapshot()["ducks"][0]
+        assert snap["out_of_bounds"]
+        stopped_y = rig.drv().pose.y
+        assert stopped_y < 0.1
+
+        await rig.fleet.arm("d0")  # operator re-arms: outward is still refused...
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 1.0)
+        assert rig.drv().pose.y == pytest.approx(stopped_y, abs=0.03)
+        await drive(rig.fleet, "d0", BodyVelocity(vx=-0.2), 1.5)  # ...inward is allowed
+        await asyncio.sleep(0.3)
+        assert rig.drv().pose.y > 0.1
+        assert not rig.fleet.snapshot()["ducks"][0]["out_of_bounds"]
+
+
+@run_async
+async def test_disconnect_makes_duck_lost_until_rearm_and_correction():
+    async with Rig([(1.0, 1.0, 0)]) as rig:
+        await rig.fleet.arm("d0")
+        await rig.sims[0].stop()
+        await wait_until(lambda: rig.drv().link == "lost")
+        assert not rig.drv().estimator.trusted
+
+        sim = SimDuck("d0", Pose(1.0, 1.0, 0), rig.ports[0], realistic=False)
+        rig.sims[0] = sim
+        await sim.start()
+        await wait_until(lambda: rig.drv().online, timeout=8)
+        assert not rig.drv().can_move  # no automatic resumption
+        assert not rig.drv().estimator.trusted
+        rig.fleet.reset_pose("d0")
+        await rig.fleet.arm("d0")
+        assert rig.drv().estimator.trusted and rig.drv().can_move
+
+
+@run_async
+async def test_maneuver_then_measurement_records_errors():
+    async with Rig([(0.5, 0.5, 0)], realistic=True, linear_speed=0.3) as rig:
+        await rig.fleet.arm("d0")
+        run_id = rig.fleet.start_maneuver("d0", "forward_0_5m")
+        await wait_until(lambda: run_id in rig.fleet.runs, timeout=8)
+        run = rig.fleet.runs[run_id]
+        assert run["ideal_end"]["x"] - run["start"]["x"] == pytest.approx(0.5, abs=1e-3)
+        true = rig.sims[0].true_pose
+        rec = rig.fleet.record_measurement(run_id, true)
+        # realistic sim slips: true motion is shorter than reported velocity says
+        assert rec["estimate_error"]["dx"] > 0.0
+        assert rec["estimate_error"]["dist"] < 0.15
+
+
+@run_async
+async def test_sim_rejects_unknown_fields_like_the_device():
+    async with Rig([(1.0, 1.0, 0)]) as rig:
+        await rig.drv()._send({"type": "set_speed", "linear_speed": 0.1, "turn_speed": 0.3,
+                               "bogus": 1})
+        await wait_until(lambda: rig.drv().last_error is not None)
