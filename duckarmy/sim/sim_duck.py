@@ -1,6 +1,11 @@
 """A Simulated Duck speaking the Duck Protocol subset over HTTP + WebSocket.
 
-Doubles as the reference implementation for the in-house ducks (ADR 0001). It is strict where
+Doubles as the reference implementation for the in-house ducks (ADR 0001).
+
+firmware="studio" mimics the current WonderDuck firmware as Studio talks to it (the reference,
+ADR 0003): no /health, a single /control session, no control_owned/control_owner (only
+human_owner), input frames with any field beyond the required nine and actions carrying a
+request_id are rejected. firmware="doc" follows the older API document. It is strict where
 the real device is strict (unknown fields -> error, seq must increase, 150 ms input timeout) and
 models odometry error: the reported velocity is the gait's intent, the true motion slips.
 """
@@ -40,7 +45,11 @@ class _Session:
 
 class SimDuck:
     def __init__(self, name: str, start_pose: Pose, port: int, host: str = "127.0.0.1",
-                 seed: int | None = 0, realistic: bool = True, status_hz: float = 20.0):
+                 seed: int | None = 0, realistic: bool = True, status_hz: float = 20.0,
+                 firmware: str = "studio"):
+        if firmware not in ("studio", "doc"):
+            raise ValueError(firmware)
+        self.firmware = firmware
         self.name = name
         self.host = host
         self.port = port
@@ -91,9 +100,13 @@ class SimDuck:
 
     # ------------------------------------------------------------------ HTTP
     async def _health(self, _req):
+        if self.firmware == "studio":
+            return web.json_response({"error": "文件不存在"}, status=404)
         return web.json_response({"ready": True, "version": "sim-0.2.0"})
 
     async def _capabilities(self, _req):
+        if self.firmware == "studio":
+            return web.json_response({"error": "文件不存在"}, status=404)
         return web.json_response({"tof_enabled": False, "head_imu_enabled": False})
 
     # ------------------------------------------------------------------ state views
@@ -103,7 +116,7 @@ class SimDuck:
 
     def _controls_for(self, s: _Session) -> dict:
         owner = self.owner
-        return {
+        controls = {
             "mode": "drive", "human_connected": True, "armed": s.armed(self._now()),
             "control_owned": owner is s,
             "control_owner": owner.client if owner else None,
@@ -112,6 +125,10 @@ class SimDuck:
             "linear_speed": self.speed["linear_speed"], "turn_speed": self.speed["turn_speed"],
             "obstacle": {"enabled": False, "threshold_mm": 500, "clear_delay_ms": 200},
         }
+        if self.firmware == "studio":
+            del controls["control_owned"], controls["control_owner"]
+            controls["human_owner"] = "web" if owner is not None else None
+        return controls
 
     def _imu_yaw(self) -> float:
         return wrap_angle(self.true_pose.theta + self.imu_yaw_offset)
@@ -182,6 +199,12 @@ class SimDuck:
     async def _control(self, req: web.Request):
         ws = web.WebSocketResponse(heartbeat=0.5)
         await ws.prepare(req)
+        if self.firmware == "studio" and self.sessions:
+            await ws.send_str(json.dumps({"type": "error",
+                                          "message": "已有其他网页正在控制，请关闭其他控制页面后重试"},
+                                         ensure_ascii=False))
+            await ws.close()
+            return ws
         s = _Session(ws, req.query.get("client", "app"))
         self.sessions.add(s)
         s.last_controls = self._controls_for(s)
@@ -224,7 +247,8 @@ class SimDuck:
 
     async def _on_input(self, s: _Session, msg: dict) -> None:
         keys = set(msg)
-        missing, extra = INPUT_REQUIRED - keys, keys - INPUT_REQUIRED - INPUT_OPTIONAL
+        optional = INPUT_OPTIONAL if self.firmware == "doc" else set()
+        missing, extra = INPUT_REQUIRED - keys, keys - INPUT_REQUIRED - optional
         if missing or extra:
             await self._error(s, f"input 欄位無效：缺少 {sorted(missing)}，多出 {sorted(extra)}")
             return
@@ -241,8 +265,11 @@ class SimDuck:
         s.last_input_t = self._now()
 
     async def _on_action(self, s: _Session, msg: dict) -> None:
-        if set(msg) - {"type", "name", "request_id"} or not isinstance(msg.get("name"), str):
-            await self._error(s, "action 欄位無效")
+        allowed = {"type", "name", "request_id"} if self.firmware == "doc" else {"type", "name"}
+        if set(msg) - allowed or not isinstance(msg.get("name"), str):
+            extra = sorted(set(msg) - allowed)
+            await self._error(s, f"invalid control message: unknown field `{extra[0]}`, expected `name`"
+                              if extra else "action 欄位無效")
             return
         name = msg["name"]
         accepted, reason = False, None
@@ -259,7 +286,11 @@ class SimDuck:
                     self._enable_at = self._now() + ENABLE_DELAY_S
                 accepted, reason = True, "enabled — driving"
         elif name == "stop":
-            self.owner = None
+            # doc: stop ends the control intent. Current firmware (studio) only stops the current
+            # motion; Studio keeps driving afterwards without a new manual_prepare_drive.
+            if self.firmware == "doc":
+                self.owner = None
+            self.vel = [0.0, 0.0, 0.0]
             accepted = True
         elif name == "center_head":
             accepted = self.owner is s
@@ -281,7 +312,8 @@ class SimDuck:
             await self._error(s, "set_speed 需要 linear_speed 與 turn_speed")
             return
         lin, turn = msg["linear_speed"], msg["turn_speed"]
-        if not (isinstance(lin, (int, float)) and 0 <= lin <= 0.30
+        max_lin = 0.40 if self.firmware == "studio" else 0.30
+        if not (isinstance(lin, (int, float)) and 0 <= lin <= max_lin
                 and isinstance(turn, (int, float)) and 0 <= turn <= 1.0):
             await self._error(s, "速度超出範圍")
             return

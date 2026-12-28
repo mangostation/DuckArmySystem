@@ -16,6 +16,7 @@ import time
 
 import aiohttp
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from .config import load_config
 from .fleet import Fleet
@@ -29,10 +30,11 @@ async def _forever() -> None:
     await asyncio.Event().wait()
 
 
-async def start_sims(cfg, realistic: bool) -> list[SimDuck]:
+async def start_sims(cfg, realistic: bool, firmware: str | None = None) -> list[SimDuck]:
     sims = []
     for i, d in enumerate(cfg.ducks):
-        sim = SimDuck(d.name, d.start_pose, d.port, host=d.host, seed=i, realistic=realistic)
+        sim = SimDuck(d.name, d.start_pose, d.port, host=d.host, seed=i, realistic=realistic,
+                      firmware=firmware or d.firmware)
         await sim.start()
         sims.append(sim)
         print(f"模擬鴨子 {d.name} 於 http://{d.host}:{d.port}")
@@ -41,7 +43,7 @@ async def start_sims(cfg, realistic: bool) -> list[SimDuck]:
 
 async def cmd_serve(args, with_sims: bool = False) -> None:
     cfg = load_config(args.config)
-    sims = await start_sims(cfg, not args.ideal) if with_sims else []
+    sims = await start_sims(cfg, not args.ideal, args.firmware) if with_sims else []
     recorder = Recorder(cfg.log_dir)
     fleet = Fleet(cfg, recorder)
     await fleet.start()
@@ -59,7 +61,7 @@ async def cmd_serve(args, with_sims: bool = False) -> None:
 
 async def cmd_sim(args) -> None:
     cfg = load_config(args.config)
-    sims = await start_sims(cfg, not args.ideal)
+    sims = await start_sims(cfg, not args.ideal, args.firmware)
     try:
         await _forever()
     finally:
@@ -79,9 +81,12 @@ async def cmd_probe(args) -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"GET {path} 失敗：{exc!r}")
 
-    url = f"ws://{args.host}:{args.port}/control?client=app"
+    url = f"ws://{args.host}:{args.port}/control"  # like Studio: no ?client
     try:
         await _probe_control(url, args)
+    except ConnectionClosed as exc:
+        print(f"/control 連線被鴨子關閉：{exc}\n"
+              "這台韌體同時只允許一條控制連線：請先關閉所有 Studio 網頁或其他主控端。")
     except (OSError, asyncio.TimeoutError) as exc:
         print(f"無法連線 {url}：{exc}\n確認同一網段（WSL2 預設 NAT 連不到鴨子熱點，見 README 步驟 0）。")
 
@@ -138,6 +143,9 @@ def main() -> None:
         sp = sub.add_parser(name)
         sp.add_argument("--config", required=True)
         sp.add_argument("--ideal", action="store_true", help="模擬鴨子無打滑、無漂移")
+        sp.add_argument("--firmware", choices=("studio", "doc"), default=None,
+                        help="模擬鴨子的韌體：照 Studio 對應的目前韌體（studio）或照舊版接口文件（doc）；"
+                             "預設跟設定檔每隻鴨子的 firmware 相同")
     pr = sub.add_parser("probe", help="唯讀檢查一隻鴨子（不送任何指令）")
     pr.add_argument("host")
     pr.add_argument("--port", type=int, default=8081)

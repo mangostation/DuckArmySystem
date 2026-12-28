@@ -185,7 +185,7 @@ function updateCards() {
     const yesno = v => (v === true ? "是" : v === false ? "否" : "—");
     const cv = s.current_velocity;
     card.querySelector("[data-k=grid]").innerHTML = [
-      ["輸入就緒", yesno(c.armed)], ["控制權", yesno(c.control_owned)], ["控制來源", c.control_owner ?? "—"],
+      ["輸入就緒", yesno(c.armed)], ["控制權", yesno(d.owns_control)], ["控制來源", c.control_owner ?? c.human_owner ?? "—"],
       ["健康", yesno(s.healthy)], ["運動啟用", yesno(s.motion_enabled)], ["跌倒", yesno(s.fallen)],
       ["電量", s.battery_percent != null ? s.battery_percent + "%" : "—"],
       ["status 頻率", d.status_hz ? d.status_hz.toFixed(1) + " Hz" : "—"],

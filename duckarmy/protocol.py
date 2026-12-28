@@ -57,36 +57,64 @@ def velocity_to_sticks(
     )
 
 
-def input_msg(seq: int, sticks: Sticks = NEUTRAL, active: bool = True) -> dict:
-    return {
+# "studio": what WonderDuck Studio speaks on the current (newer than documented) firmware. This is
+#   the reference (ADR 0003). /control without ?client, input takes only the required fields,
+#   action takes no request_id (its action_result is matched by name), no control_owned.
+# "doc": the older API document (firmware v0.1.5 / service 0.2.0), kept for comparison.
+FIRMWARES = ("studio", "doc")
+
+
+def input_msg(seq: int, sticks: Sticks = NEUTRAL, active: bool = True,
+              firmware: str = "studio") -> dict:
+    """The required fields; "doc" firmware also gets head_stick and an explicit mouth_held."""
+    msg = {
         "type": "input",
         "seq": seq,
         "left_x": sticks.left_x,
         "left_y": sticks.left_y,
         "right_x": sticks.right_x,
         "right_y": 0,
-        "head_stick": [0, 0],
         "left_trigger": 0,
         "right_trigger": 0,
         "buttons": [],
         "active": active,
-        "mouth_held": False,
     }
+    if firmware == "doc":
+        msg["head_stick"] = [0, 0]
+        msg["mouth_held"] = False
+    return msg
 
 
-def action_msg(name: str, request_id: int) -> dict:
-    return {"type": "action", "name": name, "request_id": request_id}
+def action_msg(name: str, request_id: int | None = None) -> dict:
+    msg = {"type": "action", "name": name}
+    if request_id is not None:
+        msg["request_id"] = request_id
+    return msg
 
 
 def set_speed_msg(linear_speed: float, turn_speed: float) -> dict:
     return {"type": "set_speed", "linear_speed": linear_speed, "turn_speed": turn_speed}
 
 
+def owns_control(controls: dict) -> bool:
+    """Whether this session holds manual control.
+
+    Firmware matching the API doc reports control_owned. Current firmware (what Studio talks to)
+    does not: it allows a single /control session and reports only human_owner, which is
+    "web" (our session) or "gamepad" (a physical controller) or null; Studio treats anything
+    but "gamepad" as usable, and so do we.
+    """
+    if "control_owned" in controls:
+        return controls["control_owned"] is True
+    return (controls.get("human_connected") is True
+            and controls.get("human_owner") in (None, "web", "app"))
+
+
 def can_move(controls: dict, status: dict) -> bool:
     """All conditions the WonderDuck docs require before sending non-zero motion input."""
     return (
         controls.get("armed") is True
-        and controls.get("control_owned") is True
+        and owns_control(controls)
         and controls.get("mode") == "drive"
         and status.get("robotd_connected") is True
         and status.get("healthy") is True

@@ -2,12 +2,14 @@
 
 import asyncio
 import functools
+import json
 import math
 import socket
 
 import pytest
 
 from duckarmy.config import parse_config
+from duckarmy.driver import DriverError
 from duckarmy.fleet import Fleet, FleetError
 from duckarmy.geometry import Pose
 from duckarmy.protocol import BodyVelocity
@@ -39,16 +41,19 @@ async def wait_until(pred, timeout=5.0):
 class Rig:
     """N simulated ducks + a Fleet connected to them."""
 
-    def __init__(self, poses_deg, realistic=False, linear_speed=0.2, turn_speed=0.6, margin=0.1):
+    def __init__(self, poses_deg, realistic=False, linear_speed=0.2, turn_speed=0.6, margin=0.1,
+                 firmware="studio"):
         self.ports = [free_port() for _ in poses_deg]
         data = {
             "arena": {"width": 2.0, "height": 2.0, "boundary_margin": margin},
             "duck": [{"name": f"d{i}", "model": "sim", "host": "127.0.0.1", "port": port,
-                      "start_pose": list(p), "linear_speed": linear_speed, "turn_speed": turn_speed}
+                      "start_pose": list(p), "linear_speed": linear_speed, "turn_speed": turn_speed,
+                      "firmware": firmware}
                      for i, (p, port) in enumerate(zip(poses_deg, self.ports))],
         }
         self.cfg = parse_config(data)
-        self.sims = [SimDuck(d.name, d.start_pose, d.port, seed=i, realistic=realistic)
+        self.sims = [SimDuck(d.name, d.start_pose, d.port, seed=i, realistic=realistic,
+                             firmware=firmware)
                      for i, d in enumerate(self.cfg.ducks)]
         self.fleet = Fleet(self.cfg)
 
@@ -77,6 +82,10 @@ async def drive(fleet, name, cmd, seconds):
         except FleetError:
             pass
         await asyncio.sleep(0.05)
+    try:
+        fleet.teleop(name, BodyVelocity())  # key released: zero now, don't wait for the TTL
+    except FleetError:
+        pass
 
 
 @run_async
@@ -173,3 +182,64 @@ async def test_sim_rejects_unknown_fields_like_the_device():
         await rig.drv()._send({"type": "set_speed", "linear_speed": 0.1, "turn_speed": 0.3,
                                "bogus": 1})
         await wait_until(lambda: rig.drv().last_error is not None)
+
+
+@run_async
+async def test_studio_firmware_arms_and_moves_with_minimal_input():
+    """Current firmware: one session, no control_owned, rejects extra input fields."""
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        assert "control_owned" not in rig.drv().controls
+        await rig.fleet.arm("d0")
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 1.0)
+        await asyncio.sleep(0.4)
+        assert rig.drv().pose.y > 0.6
+        assert rig.drv().last_error is None
+
+
+@run_async
+async def test_doc_dialect_against_studio_firmware_is_rejected_and_never_arms():
+    async with Rig([(1.0, 1.0, 0)], firmware="studio") as rig:
+        rig.drv().cfg.firmware = "doc"  # misconfigured: send head_stick/mouth_held
+        await asyncio.sleep(0.3)  # let the input-ready state lapse
+        with pytest.raises(DriverError):
+            await rig.fleet.arm("d0")
+        assert "head_stick" in rig.drv().last_error
+        # one error event, not one per 40 ms frame
+        assert sum("head_stick" in e for _, e in rig.drv().events) == 1
+
+
+@run_async
+async def test_studio_firmware_allows_only_one_control_session():
+    async with Rig([(1.0, 1.0, 0)], firmware="studio") as rig:
+        from websockets.asyncio.client import connect
+        async with connect(rig.cfg.ducks[0].control_url) as ws:
+            msg = json.loads(await ws.recv())
+            assert msg["type"] == "error" and "其他网页" in msg["message"]
+
+
+@run_async
+async def test_doc_firmware_still_supported():
+    """The older API document's dialect (request_id, control_owned, ?client=app)."""
+    async with Rig([(1.0, 0.5, 90)], firmware="doc") as rig:
+        assert rig.cfg.ducks[0].control_url.endswith("/control?client=app")
+        assert "control_owned" in rig.drv().controls
+        await rig.fleet.arm("d0")
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 1.0)
+        await asyncio.sleep(0.4)
+        assert rig.drv().pose.y > 0.6
+        assert await rig.fleet.stop("d0")
+
+
+@run_async
+async def test_stop_latches_until_rearm_even_if_firmware_would_keep_driving():
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        await rig.fleet.arm("d0")
+        await rig.fleet.stop_all()
+        assert rig.drv().device_can_move  # current firmware: stop doesn't revoke control...
+        y0 = rig.sims[0].true_pose.y
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.8)
+        assert rig.sims[0].true_pose.y == pytest.approx(y0, abs=1e-3)  # ...but our latch holds
+        await rig.fleet.arm("d0")
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.8)
+        await asyncio.sleep(0.3)
+        assert rig.sims[0].true_pose.y > y0 + 0.08

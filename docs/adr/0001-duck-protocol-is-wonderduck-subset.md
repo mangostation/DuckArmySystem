@@ -4,15 +4,20 @@
 
 ## 最小子集
 
-- `GET /health` → `{"ready": bool, "version": str}`
-- WebSocket `/control?client=app`，每則訊息是一個 JSON 文字幀，以 `type` 區分：
+依據是 WonderDuck Studio 在目前韌體上的實際協議，不是舊版的 API 接口 PDF（見 [ADR 0003](0003-wonderduck-studio-is-the-protocol-reference.md)）。
+
+- WebSocket `/control`（不帶 query），同時只接受一條連線。每則訊息是一個 JSON 文字幀，以 `type` 區分：
   - 鴨子送出：`lease`（含 `controls`）、`controls`、`status`、`action_result`、`error`
-  - 主控端送出：`input`（每 40 ms 一幀，`seq` 嚴格遞增）、`action`（`manual_prepare_drive`、`stop`）、`set_speed`
+  - 主控端送出：
+    - `input`：每 40 ms 一幀，只含 `seq`（嚴格遞增）、`left_x`、`left_y`、`right_x`、`right_y`、`left_trigger`、`right_trigger`、`buttons`、`active`
+    - `action`：只含 `name`（`manual_prepare_drive`、`stop`），回 `action_result`（`name`、`accepted`、`reason`）
+    - `set_speed`：`linear_speed`、`turn_speed`，成功時回 `controls`
+- 收到未知欄位或格式錯誤時回 `{"type":"error","message":...}`。
 - `status` 必須提供：`robotd_connected`、`healthy`、`motion_enabled`、`motion_homed`、`rest_phase`、`fallen`、`limp`、`battery_percent`、`current_velocity` [前向 m/s, 側向 m/s, 轉動 rad/s]、`imu_quat` [w, x, y, z]（身體的姿態，z 軸朝上）
-- `controls` 必須提供：`armed`、`control_owned`、`control_owner`、`mode`、`linear_speed`、`turn_speed`
+- `controls` 必須提供：`human_connected`、`armed`、`human_owner`、`mode`、`linear_speed`、`turn_speed`
 - 輸入超過約 150 ms 沒更新，鴨子必須自行歸零停下
 
-`duckarmy/sim/` 裡的模擬鴨子就是這個子集的參考實作。
+`duckarmy/sim/` 裡的模擬鴨子（`firmware="studio"`）就是這個子集的參考實作。
 
 ## Consequences
 

@@ -23,12 +23,13 @@ from .protocol import (
     action_msg,
     can_move,
     input_msg,
+    owns_control,
     set_speed_msg,
     velocity_to_sticks,
 )
 from .recorder import NullRecorder, Recorder
 
-CONTROLS_FIELDS = ("human_connected", "armed", "control_owned", "control_owner", "mode",
+CONTROLS_FIELDS = ("human_connected", "armed", "control_owned", "control_owner", "human_owner", "mode",
                    "linear_speed", "turn_speed")
 STATUS_FIELDS = ("robotd_connected", "healthy", "health_degraded", "health_reason",
                  "motion_enabled", "motion_homed", "rest_phase", "fallen", "limp",
@@ -56,6 +57,10 @@ class DuckDriver:
         self.status: dict = {}
         self.link = "connecting"  # connecting | online | lost
         self.ever_online = False
+        # Stop latch: set by stop, a new connection and a lost link; cleared only by arm().
+        # Current firmware keeps accepting motion input after `stop`, so without this a stray
+        # teleop key after Stop All would make the duck walk again.
+        self.halted = True
         self.last_error: str | None = None
         self.events: deque[tuple[float, str]] = deque(maxlen=30)
         self.guard: Guard | None = None
@@ -63,7 +68,9 @@ class DuckDriver:
         self._ws = None
         self._seq = 0
         self._request_id = 0
-        self._pending: dict[int, asyncio.Future] = {}
+        self._pending: dict[int, asyncio.Future] = {}  # by request_id ("doc" firmware)
+        self._pending_by_name: dict[str, asyncio.Future] = {}  # by action name ("studio")
+        self._action_lock = asyncio.Lock()  # without request_id, actions must go one at a time
         self._cmd: BodyVelocity = ZERO
         self._cmd_deadline = 0.0
         self._last_logged_sticks: Sticks | None = None
@@ -79,16 +86,25 @@ class DuckDriver:
         self.recorder.log(self.name, "event", {"text": text})
 
     def _set_error(self, text: str) -> None:
+        repeat = text == self.last_error
         self.last_error = text
-        self.event(f"錯誤：{text}")
+        if not repeat:  # a per-frame rejection would otherwise flood events and the log
+            self.event(f"錯誤：{text}")
 
     @property
     def online(self) -> bool:
         return self.link == "online"
 
     @property
-    def can_move(self) -> bool:
+    def device_can_move(self) -> bool:
+        """The device would accept motion input (ignores our stop latch)."""
         return self.online and can_move(self.controls, self.status)
+
+    @property
+    def can_move(self) -> bool:
+        """Non-zero motion is allowed: the device is ready and the operator has armed since the
+        last stop."""
+        return self.device_can_move and not self.halted
 
     @property
     def pose(self) -> Pose:
@@ -120,6 +136,7 @@ class DuckDriver:
         self._last_logged_sticks = None
         self.controls, self.status = {}, {}
         self.link = "online"
+        self.halted = True
         self.ever_online = True
         self.last_error = None
         self.event("已連線")
@@ -136,15 +153,17 @@ class DuckDriver:
             self._ws = None
 
     def _link_down(self) -> None:
+        self.halted = True
         if self.ever_online and self.link != "lost":
             self.link = "lost"
             self.estimator.mark_untrusted("失聯")
             self.event("失聯：姿態不可信，重連後需重新啟動並校正")
         self._cmd = ZERO
-        for fut in self._pending.values():
+        for fut in [*self._pending.values(), *self._pending_by_name.values()]:
             if not fut.done():
                 fut.set_exception(DriverError("連線中斷，結果未知"))
         self._pending.clear()
+        self._pending_by_name.clear()
 
     async def _reader(self, ws) -> None:
         async for raw in ws:
@@ -156,8 +175,9 @@ class DuckDriver:
                 self._handle(msg)
 
     def _handle(self, msg: dict) -> None:
-        self.recorder.log(self.name, "rx", msg)
         kind = msg.get("type")
+        if not (kind == "error" and msg.get("message") == self.last_error):
+            self.recorder.log(self.name, "rx", msg)
         if kind in ("lease", "controls") and isinstance(msg.get("controls"), dict):
             self.controls = dict(msg["controls"])
         elif kind == "status" and isinstance(msg.get("status"), dict):
@@ -168,11 +188,15 @@ class DuckDriver:
             if self.on_pose is not None:
                 self.on_pose(self)
         elif kind == "action_result":
-            fut = self._pending.pop(msg.get("request_id"), None)
+            if "request_id" in msg:
+                fut = self._pending.pop(msg["request_id"], None)
+            else:
+                fut = self._pending_by_name.pop(msg.get("name"), None)
             if fut is not None and not fut.done():
                 fut.set_result(msg)
         elif kind == "error":
             self._set_error(str(msg.get("message", "設備返回錯誤")))
+            return
         # unknown types and fields are tolerated, as the protocol requires
 
     async def _input_loop(self, ws) -> None:
@@ -180,9 +204,10 @@ class DuckDriver:
         while True:
             sticks = self._current_sticks()
             self._seq += 1
-            await asyncio.wait_for(ws.send(json.dumps(input_msg(self._seq, sticks))), 0.1)
+            msg = input_msg(self._seq, sticks, firmware=self.cfg.firmware)
+            await asyncio.wait_for(ws.send(json.dumps(msg)), 0.1)
             if sticks != self._last_logged_sticks:  # log changes only, not every heartbeat
-                self.recorder.log(self.name, "tx", input_msg(self._seq, sticks))
+                self.recorder.log(self.name, "tx", msg)
                 self._last_logged_sticks = sticks
             next_t += self.INPUT_PERIOD
             now = self._now()
@@ -212,17 +237,31 @@ class DuckDriver:
         self.recorder.log(self.name, "tx", msg)
 
     async def _action(self, name: str, timeout: float) -> dict:
-        self._request_id += 1
-        rid = self._request_id
         fut = asyncio.get_running_loop().create_future()
-        self._pending[rid] = fut
+        if self.cfg.firmware == "doc":
+            self._request_id += 1
+            rid = self._request_id
+            self._pending[rid] = fut
+            try:
+                await self._send(action_msg(name, rid))
+                return await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError:
+                raise DriverError(f"{name}：逾時未回應，結果未知") from None
+            finally:
+                self._pending.pop(rid, None)
         try:
-            await self._send(action_msg(name, rid))
+            await asyncio.wait_for(self._action_lock.acquire(), timeout)
+        except asyncio.TimeoutError:
+            raise DriverError(f"{name}：前一個動作尚未回應") from None
+        try:
+            self._pending_by_name[name] = fut
+            await self._send(action_msg(name))
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
             raise DriverError(f"{name}：逾時未回應，結果未知") from None
         finally:
-            self._pending.pop(rid, None)
+            self._pending_by_name.pop(name, None)
+            self._action_lock.release()
 
     async def _wait_until(self, pred: Callable[[], bool], timeout: float, what: str) -> None:
         end = self._now() + timeout
@@ -242,11 +281,12 @@ class DuckDriver:
             return
         if self.status.get("healthy") is False:
             raise DriverError(self.status.get("health_reason") or "設備未通過健康檢查")
-        await self._wait_until(lambda: self.controls.get("armed") is True, 5, "輸入通道就緒")
-        res = await self._action("manual_prepare_drive", 10)
-        if res.get("accepted") is not True:
-            raise DriverError(res.get("reason") or "啟動請求被拒絕")
-        await self._wait_until(lambda: self.can_move, 8, "等待可運動狀態")
+        if not self.device_can_move:  # already standing and ready: only the latch needs clearing
+            await self._wait_until(lambda: self.controls.get("armed") is True, 5, "輸入通道就緒")
+            res = await self._action("manual_prepare_drive", 10)
+            if res.get("accepted") is not True:
+                raise DriverError(res.get("reason") or "啟動請求被拒絕")
+            await self._wait_until(lambda: self.device_can_move, 8, "等待可運動狀態")
         lin, turn = self.cfg.linear_speed, self.cfg.turn_speed
         await self._send(set_speed_msg(lin, turn))
         await self._wait_until(
@@ -260,10 +300,14 @@ class DuckDriver:
                     self.event(f"頭部回中被拒：{res.get('reason')}")
             except DriverError as exc:
                 self.event(f"頭部回中：{exc}")
+        if not self.device_can_move:
+            raise DriverError("啟動途中失去可運動狀態")
+        self.halted = False
         self.event("已啟動")
 
     async def stop(self) -> bool:
-        """Zero the command and send the device-level stop. Returns whether it was accepted."""
+        """Latch, zero the command and send the device-level stop. Returns whether it was accepted."""
+        self.halted = True
         self.clear_command()
         if not self.online:
             self.event("停止：未連線，請現場確認")
@@ -314,6 +358,8 @@ class DuckDriver:
             "host": f"{self.cfg.host}:{self.cfg.port}",
             "link": self.link,
             "can_move": self.can_move,
+            "halted": self.halted,
+            "owns_control": self.online and owns_control(self.controls),
             "controls": {k: self.controls.get(k) for k in CONTROLS_FIELDS},
             "status": {k: self.status.get(k) for k in STATUS_FIELDS if k in self.status},
             "status_hz": self.status_hz(),

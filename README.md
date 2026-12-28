@@ -2,6 +2,8 @@
 
 這套系統用一個主控端同時控制多隻機器鴨子：發布指令、在 2 m × 2 m 的虛擬地圖上推算每隻鴨子的姿態，並在網頁俯視圖上操作。名詞定義見 [GLOSSARY.md](GLOSSARY.md)，關鍵決策見 [docs/adr/](docs/adr/)。
 
+> 協議以 WonderDuck Studio 在目前韌體上的實際行為為準，舊版 API 接口 PDF 只當參考（[ADR 0003](docs/adr/0003-wonderduck-studio-is-the-protocol-reference.md)）。
+
 ## 安裝
 
 ```bash
@@ -17,7 +19,7 @@ curl -sSfL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
 .venv/bin/python -m pytest                                   # 測試
 ```
 
-模擬鴨子刻意加入打滑和 IMU 漂移，推算結果會和真實位置有落差；加上 `--ideal` 可以關掉。模擬鴨子也是自研鴨子協議的參考實作，見 [ADR 0001](docs/adr/0001-duck-protocol-is-wonderduck-subset.md)。
+模擬鴨子刻意加入打滑和 IMU 漂移，推算結果會和真實位置有落差；加上 `--ideal` 可以關掉。模擬鴨子預設照 Studio 的協議（`--firmware studio`），也是自研鴨子協議的參考實作，見 [ADR 0001](docs/adr/0001-duck-protocol-is-wonderduck-subset.md)；加 `--firmware doc` 則照舊版接口文件。
 
 ## 主控台操作
 
@@ -25,7 +27,7 @@ curl -sSfL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
 |---|---|
 | 啟動（每隻各自確認） | 卡片上的「啟動」 |
 | 遙控 | 卡片上的「選為遙控」，再用 `W/S` 前後、`A/D` 左右橫移、`Q/E` 左右轉，放開按鍵就歸零 |
-| 全體停止 | 右上角紅色按鈕，或按 `空白鍵` |
+| 全體停止 | 右上角紅色按鈕，或按 `空白鍵`。停止後要再按「啟動」才能再動 |
 | 停止選中的鴨子 | `Esc` |
 | 姿態校正 | 「回起始姿態」，或按「地圖校正」後在地圖上按下實際位置、拖向鴨子面對的方向 |
 | 推算誤差實測 | 選一個測試動作並執行，結束後用捲尺量出實際終點，填入後按「記錄」，結果會寫進 `logs/calibration.jsonl` |
@@ -36,14 +38,20 @@ curl -sSfL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
 
 > 安全：場地要平坦，不能有台階，旁邊不要有人，現場要有人隨時能把鴨子拿起來。軟體停止不能取代現場停止。
 
-0. **網路**：WSL2 預設的 NAT 網路連不到 `192.168.149.1`。可以在 Windows 那邊直接跑這套程式，或者在 `%UserProfile%\.wslconfig` 加入 `[wsl2]` 和 `networkingMode=mirrored`，再執行 `wsl --shutdown` 重啟 WSL。
+> 鴨子同時只允許一條控制連線：主控端、`probe`、Studio 三者只能開一個。
+
+0. **網路**：目前的做法是讓鴨子連上筆電的 Windows 行動熱點（`192.168.137.x`）。WSL 改成 mirrored 模式也看不到熱點網卡，所以要在 Windows 用系統管理員身分建一條埠轉發，WSL 再連 `127.0.0.1:28081`：
+   ```
+   netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=28081 connectaddress=<鴨子 IP> connectport=8081
+   ```
+   鴨子換 IP 時，先用 `netsh interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=28081` 刪掉舊規則再重建。
 1. **只讀檢查**（不送任何指令）：
    ```bash
-   .venv/bin/python -m duckarmy probe 192.168.149.1
+   .venv/bin/python -m duckarmy probe 127.0.0.1 --port 28081
    ```
-   記下 status 的推送頻率，並確認 `current_velocity` 和 `imu_quat` 都有回報。
-2. **確認 IMU 裝在頭上還是身上**：執行 `probe 192.168.149.1 --watch`，同時用 Studio 只轉動頭部。如果 yaw 跟著變，四元數就來自頭部；這時保持 `center_head_on_arm = true`，走路時也不要動頭。若還是不可靠，就把 `yaw_source` 改成 `"velocity"`。
-3. **確認方向**：先關掉 Studio 的控制（同一時間只能有一個控制來源）。把鴨子放在 `config/real.toml` 設定的起始姿態上，然後執行：
+   目前的韌體沒有 `/health`，那幾行顯示 404 是正常的。記下 status 的推送頻率，並確認 `current_velocity` 和 `imu_quat` 都有回報。
+2. **確認 IMU 裝在頭上還是身上**：Studio 和 `probe` 不能同時連線，所以改成在鴨子休息時執行 `probe --watch`，用手轉動整隻鴨子，再單獨轉頭，看 yaw 是否只跟著身體變。如果轉頭時 yaw 也跟著變，就保持 `center_head_on_arm = true`，走路時不要動頭；若還是不可靠，把 `yaw_source` 改成 `"velocity"`。
+3. **確認方向**：先關掉所有 Studio 頁面。把鴨子放在 `config/real.toml` 設定的起始姿態上，然後執行：
    ```bash
    .venv/bin/python -m duckarmy serve --config config/real.toml
    ```

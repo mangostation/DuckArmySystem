@@ -15,6 +15,7 @@ from .geometry import Pose
 
 DUCK_MODELS = ("wonderduck", "inhouse", "sim")
 YAW_SOURCES = ("imu_quat", "velocity")
+MAX_LINEAR_SPEED = {"studio": 0.40, "doc": 0.30}  # m/s: Studio clamps to 0.40, the doc says 0.30
 
 
 @dataclass
@@ -25,7 +26,7 @@ class DuckConfig:
     start_pose: Pose
     port: int = 8081
     # set_speed limits: a full stick deflection is assumed to equal these speeds.
-    linear_speed: float = 0.10  # m/s, WonderDuck allows [0, 0.30]
+    linear_speed: float = 0.10  # m/s, Studio allows [0, 0.40]
     turn_speed: float = 0.30  # rad/s, WonderDuck allows [0, 1.00]
     # Stick sign calibration. left_x = lateral_stick_sign * vy / linear_speed,
     # right_x = turn_stick_sign * omega / turn_speed. Defaults assume +stick means right.
@@ -36,10 +37,14 @@ class DuckConfig:
     velocity_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     yaw_source: str = "imu_quat"
     center_head_on_arm: bool = False
+    # Protocol dialect, see protocol.FIRMWARES: "studio" (current firmware, the reference) or "doc"
+    firmware: str = "studio"
 
     @property
     def control_url(self) -> str:
-        return f"ws://{self.host}:{self.port}/control?client=app"
+        # Studio connects without ?client; the doc's examples use client=app
+        query = "?client=app" if self.firmware == "doc" else ""
+        return f"ws://{self.host}:{self.port}/control{query}"
 
     @property
     def http_base(self) -> str:
@@ -95,10 +100,13 @@ def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
         duck = DuckConfig(**raw)
         if duck.model not in DUCK_MODELS:
             raise ValueError(f"duck {duck.name}: model must be one of {DUCK_MODELS}")
+        if duck.firmware not in ("studio", "doc"):
+            raise ValueError(f"duck {duck.name}: firmware must be studio or doc")
         if duck.yaw_source not in YAW_SOURCES:
             raise ValueError(f"duck {duck.name}: yaw_source must be one of {YAW_SOURCES}")
-        if not (0 < duck.linear_speed <= 0.30 and 0 < duck.turn_speed <= 1.0):
-            raise ValueError(f"duck {duck.name}: linear_speed (0,0.30], turn_speed (0,1.00]")
+        max_lin = MAX_LINEAR_SPEED[duck.firmware]
+        if not (0 < duck.linear_speed <= max_lin and 0 < duck.turn_speed <= 1.0):
+            raise ValueError(f"duck {duck.name}: linear_speed (0,{max_lin:.2f}], turn_speed (0,1.00]")
         if not arena.inside_boundary(duck.start_pose.x, duck.start_pose.y):
             raise ValueError(f"duck {duck.name}: start_pose is outside the arena boundary")
         ducks.append(duck)

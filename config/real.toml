@@ -13,10 +13,14 @@ port = 8000
 [[duck]]
 name = "wd1"
 model = "wonderduck"
-host = "192.168.149.1"     # 直連熱點時的位址；接上專用路由器後改成保留的固定 IP
-port = 8081
+# 鴨子在筆電 Windows 行動熱點 DuckyFarm 上是 192.168.137.182:8081（熱點不能保留 IP，可能會變）。
+# WSL 的 mirrored 模式不鏡像熱點網卡，所以經 Windows 埠轉發連過去：
+#   netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=28081 connectaddress=192.168.137.182 connectport=8081
+# 直連鴨子自己的熱點時改成 host = "192.168.149.1"、port = 8081
+host = "127.0.0.1"
+port = 28081
 start_pose = [0.4, 0.4, 90]
-linear_speed = 0.10        # m/s，搖桿滿檔對應的速度上限（裝置允許 0–0.30）
+linear_speed = 0.10        # m/s，搖桿滿檔對應的速度上限（Studio 允許 0–0.40）
 turn_speed = 0.30          # rad/s（裝置允許 0–1.00）
 # ---- 以下為待實測校準的假設值 ----
 lateral_stick_sign = -1.0  # 假設 left_x > 0 = 往右橫移
@@ -24,6 +28,7 @@ turn_stick_sign = -1.0     # 假設 right_x > 0 = 往右轉
 velocity_scale = [1.0, 1.0, 1.0]  # current_velocity [前向, 側向, 轉動] 的修正倍率
 yaw_source = "imu_quat"    # 若確認四元數來自頭部且無法補償，改為 "velocity"
 center_head_on_arm = true  # 啟動後頭部回中，避免頭部 IMU 的 yaw 偏離身體
+firmware = "studio"        # 照 WonderDuck Studio 的實際協議（ADR 0003）；舊版接口文件填 "doc"
 
 # [[duck]]
 # name = "ih1"
