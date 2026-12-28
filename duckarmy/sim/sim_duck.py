@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 import random
+import socket
 import time
 
 from aiohttp import WSMsgType, web
@@ -27,6 +28,12 @@ INPUT_REQUIRED = {"type", "seq", "left_x", "left_y", "right_x", "right_y", "left
 INPUT_OPTIONAL = {"head_stick", "mouth_held", "mouth_auto", "mouth_cancel"}
 INPUT_TIMEOUT_S = 0.15
 ENABLE_DELAY_S = 1.0
+
+
+def free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket() as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
 
 
 class _Session:
@@ -76,6 +83,15 @@ class SimDuck:
         self._tasks: list[asyncio.Task] = []
         self._enable_at: float | None = None
 
+    def reset(self, pose: Pose) -> None:
+        """Put the duck back at pose, standing still and not yet enabled (like after a restart)."""
+        self.true_pose = pose
+        self.vel = [0.0, 0.0, 0.0]
+        self.motion_enabled = self.motion_homed = False
+        self._enable_at = None
+        self.owner = None
+        self.fallen = False
+
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         app = web.Application()
@@ -87,6 +103,8 @@ class SimDuck:
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         await web.TCPSite(self._runner, self.host, self.port).start()
+        if self.port == 0:  # let the OS choose, then report what it chose (no free_port race)
+            self.port = self._runner.addresses[0][1]
         self._tasks = [asyncio.create_task(self._physics()), asyncio.create_task(self._publisher())]
 
     async def stop(self) -> None:

@@ -22,9 +22,13 @@ MAX_LINEAR_SPEED = {"studio": 0.40, "doc": 0.30}  # m/s: Studio clamps to 0.40, 
 class DuckConfig:
     name: str
     model: str
-    host: str
     start_pose: Pose
+    # Real duck address; leave host out for a duck that is virtual-only (e.g. not built yet).
+    host: str | None = None
     port: int = 8081
+    # "real" or "sim" (the built-in Simulated Duck). Defaults to real when a host is given.
+    # The operator can switch it at run time from the web map.
+    source: str = ""
     # set_speed limits: a full stick deflection is assumed to equal these speeds.
     linear_speed: float = 0.10  # m/s, Studio allows [0, 0.40]
     turn_speed: float = 0.30  # rad/s, WonderDuck allows [0, 1.00]
@@ -41,10 +45,20 @@ class DuckConfig:
     firmware: str = "studio"
 
     @property
-    def control_url(self) -> str:
+    def has_real(self) -> bool:
+        return bool(self.host)
+
+    def control_url_for(self, host: str, port: int) -> str:
         # Studio connects without ?client; the doc's examples use client=app
         query = "?client=app" if self.firmware == "doc" else ""
-        return f"ws://{self.host}:{self.port}/control{query}"
+        return f"ws://{host}:{port}/control{query}"
+
+    @property
+    def control_url(self) -> str:
+        """The real duck's control URL."""
+        if not self.host:
+            raise ValueError(f"duck {self.name} has no real host")
+        return self.control_url_for(self.host, self.port)
 
     @property
     def http_base(self) -> str:
@@ -98,6 +112,12 @@ def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
         if "velocity_scale" in raw:
             raw["velocity_scale"] = tuple(float(v) for v in raw["velocity_scale"])
         duck = DuckConfig(**raw)
+        if not duck.source:
+            duck.source = "real" if duck.host else "sim"
+        if duck.source not in ("real", "sim"):
+            raise ValueError(f"duck {duck.name}: source must be real or sim")
+        if duck.source == "real" and not duck.host:
+            raise ValueError(f"duck {duck.name}: source = real needs a host")
         if duck.model not in DUCK_MODELS:
             raise ValueError(f"duck {duck.name}: model must be one of {DUCK_MODELS}")
         if duck.firmware not in ("studio", "doc"):

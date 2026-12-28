@@ -12,6 +12,7 @@ from .geometry import Pose, body_to_map, wrap_angle
 from .maneuvers import MANEUVERS, run_maneuver
 from .protocol import BodyVelocity
 from .recorder import NullRecorder, Recorder
+from .sim import SimDuck
 
 
 class FleetError(Exception):
@@ -19,8 +20,11 @@ class FleetError(Exception):
 
 
 class Fleet:
-    def __init__(self, cfg: SystemConfig, recorder: Recorder | None = None):
+    def __init__(self, cfg: SystemConfig, recorder: Recorder | None = None,
+                 sim_realistic: bool = True):
         self.cfg = cfg
+        self.sim_realistic = sim_realistic
+        self.sims: dict[str, SimDuck] = {}  # each duck's built-in Simulated Duck
         self.recorder = recorder or NullRecorder()
         self.drivers: dict[str, DuckDriver] = {}
         for dc in cfg.ducks:
@@ -37,6 +41,12 @@ class Fleet:
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
+        for i, (name, drv) in enumerate(self.drivers.items()):
+            sim = SimDuck(name, drv.cfg.start_pose, 0, seed=i, realistic=self.sim_realistic,
+                          firmware=drv.cfg.firmware)
+            await sim.start()
+            self.sims[name] = sim
+            drv.sim_port = sim.port
         for drv in self.drivers.values():
             self._tasks.append(asyncio.create_task(drv.run(), name=f"duck-{drv.name}"))
 
@@ -48,6 +58,8 @@ class Fleet:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        for sim in self.sims.values():
+            await sim.stop()
         self.recorder.close()
 
     def driver(self, name: str) -> DuckDriver:
@@ -82,6 +94,16 @@ class Fleet:
         if name in self._maneuvers:
             raise FleetError("測試動作執行中，遙控已停用")
         drv.set_command(cmd)
+
+    async def set_source(self, name: str, source: str) -> None:
+        """Switch a duck between real and virtual. The virtual duck restarts at the Start Pose."""
+        drv = self.driver(name)
+        if name in self._maneuvers:
+            raise FleetError("測試動作執行中，請先停止")
+        if source == "sim" and drv.source != "sim":
+            self.sims[name].reset(drv.cfg.start_pose)
+        await drv.set_source(source)
+        self._out_of_bounds[name] = False
 
     def reset_pose(self, name: str, pose: Pose | None = None) -> None:
         drv = self.driver(name)
@@ -190,6 +212,7 @@ class Fleet:
             "arena": {"width": a.width, "height": a.height, "boundary_margin": a.boundary_margin},
             "maneuvers": [{"name": m.name, "label": m.label} for m in MANEUVERS.values()],
             "ducks": [{"name": d.name, "model": d.model, "start_pose": d.start_pose.to_dict(),
+                       "has_real": d.has_real,
                        "linear_speed": d.linear_speed, "turn_speed": d.turn_speed}
                       for d in self.cfg.ducks],
         }

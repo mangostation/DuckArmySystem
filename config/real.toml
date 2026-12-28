@@ -13,6 +13,7 @@ port = 8000
 [[duck]]
 name = "wd1"
 model = "wonderduck"
+source = "real"            # 啟動時連實機；可在主控台切換成 "sim"（虛擬）。實機同時只允許一條控制連線
 # 鴨子在筆電 Windows 行動熱點 DuckyFarm 上是 192.168.137.182:8081（熱點不能保留 IP，可能會變）。
 # WSL 的 mirrored 模式不鏡像熱點網卡，所以經 Windows 埠轉發連過去：
 #   netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=28081 connectaddress=192.168.137.182 connectport=8081
@@ -30,16 +31,16 @@ yaw_source = "imu_quat"    # 若確認四元數來自頭部且無法補償，改
 center_head_on_arm = true  # 啟動後頭部回中，避免頭部 IMU 的 yaw 偏離身體
 firmware = "studio"        # 照 WonderDuck Studio 的實際協議（ADR 0003）；舊版接口文件填 "doc"
 
-# [[duck]]
-# name = "ih1"
-# model = "inhouse"
-# host = "192.168.50.12"
-# port = 8081
-# start_pose = [1.0, 0.4, 90]
+# 兩隻自研鴨子還在組裝：先不填 host，只能用虛擬鴨子。組裝好後填入固定 IP（和 port），
+# 就能在主控台上切換成實機。
+[[duck]]
+name = "ih1"
+model = "inhouse"
+start_pose = [1.0, 0.4, 90]
+# host = "192.168.137.x"
 
-# [[duck]]
-# name = "ih2"
-# model = "inhouse"
-# host = "192.168.50.13"
-# port = 8081
-# start_pose = [1.6, 0.4, 90]
+[[duck]]
+name = "ih2"
+model = "inhouse"
+start_pose = [1.6, 0.4, 90]
+# host = "192.168.137.x"

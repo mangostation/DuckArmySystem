@@ -1,4 +1,5 @@
-# 3 隻模擬鴨子，用於無實機開發：python -m duckarmy demo --config config/sim.toml
+# 3 隻虛擬鴨子，用於無實機開發：python -m duckarmy demo --config config/sim.toml
+# 沒有 host 的鴨子只能用虛擬（主控端內建的模擬鴨子）。
 log_dir = "logs"
 
 [arena]
@@ -13,21 +14,15 @@ port = 8000
 # start_pose = [x (m), y (m), θ (度)]；θ 以 +x 為 0、逆時針為正
 [[duck]]
 name = "wd1"
-model = "sim"
-host = "127.0.0.1"
-port = 18081
+model = "wonderduck"
 start_pose = [0.4, 0.4, 90]
 
 [[duck]]
 name = "ih1"
-model = "sim"
-host = "127.0.0.1"
-port = 18082
+model = "inhouse"
 start_pose = [1.0, 0.4, 90]
 
 [[duck]]
 name = "ih2"
-model = "sim"
-host = "127.0.0.1"
-port = 18083
+model = "inhouse"
 start_pose = [1.6, 0.4, 90]

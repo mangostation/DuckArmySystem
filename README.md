@@ -12,11 +12,19 @@ curl -sSfL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
 .venv/bin/pip install -e ".[dev]"
 ```
 
-## 不接實機：3 隻模擬鴨子
+## 實機與虛擬鴨子
+
+主控端會幫每隻鴨子內建一隻**虛擬鴨子**（模擬鴨子）。每張卡片右上角都有「實機／虛擬」切換：
+
+- 設定檔有填 `host` 的鴨子才能切到實機；沒填的（例如還在組裝的自研鴨子）只能用虛擬。
+- 只有在鴨子停止時才能切換。切換後姿態回到起始姿態，要再按「啟動」才會動。
+- 切到虛擬時，主控端會放掉實機那條唯一的控制連線，這時就可以開 Studio。
+- 啟動時要用實機還是虛擬，由設定檔的 `source = "real" | "sim"` 決定。
 
 ```bash
-.venv/bin/python -m duckarmy demo --config config/sim.toml   # 開 http://127.0.0.1:8000
-.venv/bin/python -m pytest                                   # 測試
+.venv/bin/python -m duckarmy serve --config config/real.toml  # wd1 實機（可切虛擬），ih1、ih2 虛擬
+.venv/bin/python -m duckarmy demo  --config config/sim.toml   # 3 隻都是虛擬，開 http://127.0.0.1:8000
+.venv/bin/python -m pytest                                    # 測試
 ```
 
 模擬鴨子刻意加入打滑和 IMU 漂移，推算結果會和真實位置有落差；加上 `--ideal` 可以關掉。模擬鴨子預設照 Studio 的協議（`--firmware studio`），也是自研鴨子協議的參考實作，見 [ADR 0001](docs/adr/0001-duck-protocol-is-wonderduck-subset.md)；加 `--firmware doc` 則照舊版接口文件。

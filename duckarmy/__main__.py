@@ -1,8 +1,8 @@
 """Command line entry points.
 
-  python -m duckarmy serve --config config/real.toml   # Controller + web map
-  python -m duckarmy sim   --config config/sim.toml    # Simulated Ducks only
-  python -m duckarmy demo  --config config/sim.toml    # both, one process
+  python -m duckarmy serve --config config/real.toml   # Controller + web map (+ built-in virtual ducks)
+  python -m duckarmy demo  --config config/sim.toml    # same as serve; sim.toml has only virtual ducks
+  python -m duckarmy sim   --config config/sim.toml    # standalone Simulated Ducks on 18081+
   python -m duckarmy probe 192.168.149.1 [--watch]     # read-only device check
 """
 
@@ -31,21 +31,22 @@ async def _forever() -> None:
 
 
 async def start_sims(cfg, realistic: bool, firmware: str | None = None) -> list[SimDuck]:
+    """Standalone Simulated Ducks (e.g. as a reference for the in-house ducks' firmware)."""
     sims = []
     for i, d in enumerate(cfg.ducks):
-        sim = SimDuck(d.name, d.start_pose, d.port, host=d.host, seed=i, realistic=realistic,
+        port = 18081 + i
+        sim = SimDuck(d.name, d.start_pose, port, host="127.0.0.1", seed=i, realistic=realistic,
                       firmware=firmware or d.firmware)
         await sim.start()
         sims.append(sim)
-        print(f"模擬鴨子 {d.name} 於 http://{d.host}:{d.port}")
+        print(f"模擬鴨子 {d.name} 於 ws://127.0.0.1:{port}/control")
     return sims
 
 
-async def cmd_serve(args, with_sims: bool = False) -> None:
+async def cmd_serve(args) -> None:
     cfg = load_config(args.config)
-    sims = await start_sims(cfg, not args.ideal, args.firmware) if with_sims else []
     recorder = Recorder(cfg.log_dir)
-    fleet = Fleet(cfg, recorder)
+    fleet = Fleet(cfg, recorder, sim_realistic=not args.ideal)
     await fleet.start()
     web = WebServer(fleet)
     await web.start(cfg.web.host, cfg.web.port)
@@ -55,8 +56,6 @@ async def cmd_serve(args, with_sims: bool = False) -> None:
     finally:
         await fleet.close()
         await web.stop()
-        for s in sims:
-            await s.stop()
 
 
 async def cmd_sim(args) -> None:
@@ -153,7 +152,7 @@ def main() -> None:
     pr.add_argument("--watch", action="store_true")
     args = p.parse_args()
     runner = {"serve": cmd_serve, "sim": cmd_sim, "probe": cmd_probe,
-              "demo": lambda a: cmd_serve(a, with_sims=True)}[args.cmd]
+              "demo": cmd_serve}[args.cmd]
     try:
         asyncio.run(runner(args))
     except KeyboardInterrupt:

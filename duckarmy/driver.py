@@ -11,6 +11,7 @@ from collections import deque
 from typing import Callable
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from .config import DuckConfig
 from .estimator import DeadReckoner
@@ -57,6 +58,10 @@ class DuckDriver:
         self.status: dict = {}
         self.link = "connecting"  # connecting | online | lost
         self.ever_online = False
+        self.source = cfg.source  # "real" | "sim"; switchable at run time
+        self.sim_port: int | None = None  # the built-in Simulated Duck, set by the Fleet
+        self._switching = False
+        self._retarget = asyncio.Event()
         # Stop latch: set by stop, a new connection and a lost link; cleared only by arm().
         # Current firmware keeps accepting motion input after `stop`, so without this a stray
         # teleop key after Stop All would make the duck walk again.
@@ -111,12 +116,23 @@ class DuckDriver:
         return self.estimator.pose
 
     # ------------------------------------------------------------------ connection
+    def target_url(self) -> str | None:
+        if self.source == "sim":
+            if self.sim_port is None:
+                return None
+            return self.cfg.control_url_for("127.0.0.1", self.sim_port)
+        return self.cfg.control_url
+
     async def run(self) -> None:
         """Connect forever. A drop makes the duck Lost; motion never resumes on its own."""
         backoff = 0.5
         while True:
+            url = self.target_url()
+            if url is None:
+                await self._wait_retarget(0.5)
+                continue
             try:
-                async with connect(self.cfg.control_url, open_timeout=5, close_timeout=2) as ws:
+                async with connect(url, open_timeout=5, close_timeout=2) as ws:
                     backoff = 0.5
                     await self._session(ws)
             except asyncio.CancelledError:
@@ -126,8 +142,40 @@ class DuckDriver:
                 if text != self.last_error:  # don't spam the same error while retrying
                     self._set_error(text)
             self._link_down()
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 5.0)
+            if await self._wait_retarget(backoff):
+                backoff = 0.5  # switched source: connect to the new target right away
+            else:
+                backoff = min(backoff * 2, 5.0)
+
+    async def _wait_retarget(self, timeout: float) -> bool:
+        try:
+            await asyncio.wait_for(self._retarget.wait(), timeout)
+        except asyncio.TimeoutError:
+            return False
+        self._retarget.clear()
+        return True
+
+    async def set_source(self, source: str) -> None:
+        """Switch between the real duck and its Simulated Duck. Only while stopped."""
+        if source not in ("real", "sim"):
+            raise DriverError(f"未知的來源：{source}")
+        if source == self.source:
+            return
+        if source == "real" and not self.cfg.has_real:
+            raise DriverError("這隻鴨子沒有設定實機位址，只能用虛擬")
+        if self.can_move:
+            raise DriverError("請先停止這隻鴨子再切換")
+        self.halted = True
+        self.clear_command()
+        self.source = source
+        self._switching = True
+        ws, self._ws = self._ws, None
+        self.link = "connecting"  # immediately: the old session must not look like the new one
+        if ws is not None:
+            await ws.close()  # run() notices, calls _link_down, then reconnects
+        else:
+            self._link_down()
+        self._retarget.set()
 
     async def _session(self, ws) -> None:
         self._ws = ws
@@ -154,6 +202,20 @@ class DuckDriver:
 
     def _link_down(self) -> None:
         self.halted = True
+        if self._switching:  # a deliberate switch is not a Lost duck
+            self._switching = False
+            self.link = "connecting"
+            self.last_error = None
+            self.controls, self.status = {}, {}
+            self._cmd = ZERO
+            self.estimator.reset(self.cfg.start_pose)
+            self.event(f"已切換為{'實機' if self.source == 'real' else '虛擬'}，姿態回到起始姿態")
+            for fut in [*self._pending.values(), *self._pending_by_name.values()]:
+                if not fut.done():
+                    fut.set_exception(DriverError("已切換來源"))
+            self._pending.clear()
+            self._pending_by_name.clear()
+            return
         if self.ever_online and self.link != "lost":
             self.link = "lost"
             self.estimator.mark_untrusted("失聯")
@@ -231,9 +293,14 @@ class DuckDriver:
                                   c.lateral_stick_sign, c.turn_stick_sign)
 
     async def _send(self, msg: dict) -> None:
-        if self._ws is None:
+        if self._ws is None or not self.online:
             raise DriverError("未連線")
-        await asyncio.wait_for(self._ws.send(json.dumps(msg)), 0.5)
+        try:
+            await asyncio.wait_for(self._ws.send(json.dumps(msg)), 0.5)
+        except ConnectionClosed:
+            raise DriverError("連線已中斷") from None
+        except asyncio.TimeoutError:
+            raise DriverError("送出逾時") from None
         self.recorder.log(self.name, "tx", msg)
 
     async def _action(self, name: str, timeout: float) -> dict:
@@ -355,7 +422,9 @@ class DuckDriver:
         return {
             "name": self.name,
             "model": self.cfg.model,
-            "host": f"{self.cfg.host}:{self.cfg.port}",
+            "host": f"{self.cfg.host}:{self.cfg.port}" if self.cfg.host else None,
+            "source": self.source,
+            "has_real": self.cfg.has_real,
             "link": self.link,
             "can_move": self.can_move,
             "halted": self.halted,

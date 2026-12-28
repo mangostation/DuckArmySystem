@@ -27,6 +27,14 @@
   .pill { font-size:11px; padding:1px 8px; border-radius:999px; background:#eef0f3; color:var(--mute); }
   .pill.ok { background:#dcfce7; color:var(--ok); } .pill.warn { background:#fef3c7; color:var(--warn); }
   .pill.bad { background:#fee2e2; color:var(--bad); }
+  .pill.real { background:#1d2330; color:#fff; } .pill.sim { background:#ede9fe; color:#6d28d9; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-left:auto; }
+  .seg button { border:0; border-radius:0; padding:3px 12px; background:#fff; color:var(--mute); }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--ink); color:#fff; }
+  .seg button.on.sim { background:#6d28d9; }
+  .seg button:disabled { opacity:.4; cursor:not-allowed; }
+  .swatch { width:22px; height:22px; flex:none; }
   .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap:2px 10px; margin:8px 0; font-size:12px; }
   .grid div span { color:var(--mute); }
   .pose { font-variant-numeric: tabular-nums; font-family: ui-monospace, monospace; font-size:13px; }
@@ -63,7 +71,11 @@
 </main>
 <div id="toast"></div>
 <script>
-const COLORS = ["#2563eb", "#d97706", "#059669", "#9333ea", "#dc2626"];
+const COLORS = [  // each duck: body fill + darker ink for its card border and trail
+  { body: "#facc15", ink: "#ca8a04" }, { body: "#60a5fa", ink: "#2563eb" },
+  { body: "#f472b6", ink: "#db2777" }, { body: "#4ade80", ink: "#16a34a" },
+  { body: "#c084fc", ink: "#9333ea" },
+];
 let desc = null, snap = null, selected = null, correcting = null, drag = null;
 const trails = {}, colorOf = {};
 let ws, nextId = 1; const pending = {};
@@ -105,10 +117,14 @@ function buildCards() {
     colorOf[d.name] = COLORS[i % COLORS.length];
     const opts = desc.maneuvers.map(m => `<option value="${m.name}">${m.label}</option>`).join("");
     const el = document.createElement("div");
-    el.className = "card"; el.id = `card-${d.name}`; el.style.setProperty("--c", colorOf[d.name]);
+    el.className = "card"; el.id = `card-${d.name}`; el.style.setProperty("--c", colorOf[d.name].ink);
     el.innerHTML = `
-      <div class="row"><span class="name">${d.name}</span><span class="pill">${d.model}</span>
-        <span data-k="badges"></span></div>
+      <div class="row"><canvas class="swatch" data-k="swatch" width="44" height="44"></canvas>
+        <span class="name">${d.name}</span><span class="pill">${d.model}</span>
+        <span data-k="badges"></span>
+        <span class="seg" title="${d.has_real ? "切換前請先停止這隻鴨子" : "沒有設定實機位址，只能用虛擬"}">
+          <button data-a="src-real" ${d.has_real ? "" : "disabled"}>實機</button><button data-a="src-sim">虛擬</button>
+        </span></div>
       <div class="pose" data-k="pose"></div>
       <div class="grid" data-k="grid"></div>
       <div class="row">
@@ -127,6 +143,7 @@ function buildCards() {
     el.addEventListener("click", ev => onCardAction(d.name, ev));
     box.appendChild(el);
   });
+  drawSwatches();
 }
 
 async function onCardAction(name, ev) {
@@ -135,6 +152,14 @@ async function onCardAction(name, ev) {
   if (a === "arm") { toast(`${name}：啟動中…（請確認現場已清空）`); await act("arm", { duck: name }, `${name} 已啟動`); }
   if (a === "stop") await act("stop", { duck: name }, `${name} 已停止`);
   if (a === "select") { selected = selected === name ? null : name; updateCards(); }
+  if (a === "src-real" || a === "src-sim") {
+    const source = a === "src-real" ? "real" : "sim";
+    const d = snap && snap.ducks.find(d => d.name === name);
+    if (d && d.source === source) return;
+    if (source === "real" && !confirm(`把 ${name} 切換成實機？\n切換後要再按「啟動」才會動，請先確認現場安全。`)) return;
+    const r = await act("set_source", { duck: name, source }, `${name} 已切換為${source === "real" ? "實機" : "虛擬"}`);
+    if (r.ok) trails[name] = [];
+  }
   if (a === "reset") await act("reset_pose", { duck: name, pose: null }, `${name} 已回到起始姿態`);
   if (a === "correct") { correcting = name; toast(`在地圖上按下 ${name} 的實際位置，拖向面對的方向後放開`); }
   if (a === "maneuver") await act("maneuver", { duck: name, name: card.querySelector("[data-k=man]").value }, "測試動作開始");
@@ -173,7 +198,11 @@ function updateCards() {
     card.classList.toggle("selected", selected === d.name);
     const c = d.controls, s = d.status;
     const link = { online: pill("在線", "ok"), lost: pill("失聯", "bad"), connecting: pill("連線中", "warn") }[d.link];
-    card.querySelector("[data-k=badges]").innerHTML = link
+    for (const b of card.querySelectorAll(".seg button")) {
+      const on = b.dataset.a === (d.source === "real" ? "src-real" : "src-sim");
+      b.classList.toggle("on", on); b.classList.toggle("sim", on && d.source === "sim");
+    }
+    card.querySelector("[data-k=badges]").innerHTML = (d.source === "real" ? pill("實機", "real") : pill("虛擬", "sim")) + link
       + (d.can_move ? pill("可運動", "ok") : pill("未啟動"))
       + (d.trusted ? "" : pill("姿態不可信", "bad"))
       + (d.out_of_bounds ? pill("超出邊界", "bad") : "")
@@ -210,11 +239,51 @@ function pushTrail(d) {
 const toPx = (x, y) => [view.ox + x * view.s, view.oy - y * view.s];
 const toMap = (px, py) => [(px - view.ox) / view.s, (view.oy - py) / view.s];
 
-function duckShape(x, y, th, size, fill, stroke, dash) {
+// A top-down duck facing +x, drawn into an already translated/rotated context. L = body length in px.
+function duckPath(c, L, o) {
+  const fill = (f) => { if (o.ghost) return; c.fillStyle = f; c.fill(); };
+  const line = () => { c.setLineDash(o.dash || []); c.lineWidth = Math.max(1.2, L / 22); c.strokeStyle = o.outline; c.stroke(); };
+  // tail
+  c.beginPath(); c.moveTo(-0.40 * L, -0.10 * L); c.lineTo(-0.62 * L, 0); c.lineTo(-0.40 * L, 0.10 * L); c.closePath(); fill(o.body); line();
+  // body
+  c.beginPath(); c.ellipse(-0.08 * L, 0, 0.40 * L, 0.27 * L, 0, 0, 2 * Math.PI); fill(o.body); line();
+  // wings (darker), one per side
+  if (!o.ghost) for (const s of [-1, 1]) {
+    c.beginPath(); c.ellipse(-0.14 * L, s * 0.13 * L, 0.24 * L, 0.09 * L, s * 0.12, 0, 2 * Math.PI); fill(o.wing);
+  }
+  // head
+  c.beginPath(); c.arc(0.30 * L, 0, 0.16 * L, 0, 2 * Math.PI); fill(o.body); line();
+  // beak
+  c.beginPath(); c.moveTo(0.42 * L, -0.07 * L); c.lineTo(0.62 * L, 0); c.lineTo(0.42 * L, 0.07 * L); c.closePath();
+  fill(o.ghost ? null : "#f97316"); line();
+  // eyes
+  if (!o.ghost) for (const s of [-1, 1]) {
+    c.beginPath(); c.arc(0.33 * L, s * 0.085 * L, Math.max(1.2, 0.03 * L), 0, 2 * Math.PI); c.fillStyle = "#1d2330"; c.fill();
+  }
+}
+function shade(hex, k) {  // darken a #rrggbb colour by factor k (0..1)
+  const n = parseInt(hex.slice(1), 16), f = v => Math.round(v * k);
+  return `rgb(${f(n >> 16)},${f((n >> 8) & 255)},${f(n & 255)})`;
+}
+function drawDuck(x, y, th, L, o) {
   const [px, py] = toPx(x, y); ctx.save(); ctx.translate(px, py); ctx.rotate(-th);
-  ctx.beginPath(); ctx.moveTo(size, 0); ctx.lineTo(-size * 0.6, size * 0.6); ctx.lineTo(-size * 0.6, -size * 0.6); ctx.closePath();
-  ctx.setLineDash(dash || []); if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-  ctx.lineWidth = 2; ctx.strokeStyle = stroke; ctx.stroke(); ctx.restore();
+  if (o.ring) { ctx.beginPath(); ctx.arc(0, 0, 0.72 * L, 0, 2 * Math.PI); ctx.lineWidth = 2; ctx.strokeStyle = o.ring; ctx.setLineDash([]); ctx.stroke(); }
+  duckPath(ctx, L, o); ctx.restore();
+}
+function duckStyle(d) {
+  const c = colorOf[d.name];
+  if (d.link !== "online") return { body: "#d1d5db", wing: "#9ca3af", outline: "#6b7280", dash: [4, 3] };
+  if (!d.trusted) return { body: "#e5e7eb", wing: shade(c.body, 0.8), outline: c.ink, dash: [4, 3] };
+  return { body: c.body, wing: shade(c.body, 0.82), outline: d.out_of_bounds ? "#ef4444" : "#1d2330" };
+}
+function drawSwatches() {
+  if (!desc) return;
+  for (const d of desc.ducks) {
+    const cv = document.querySelector(`#card-${d.name} [data-k=swatch]`); if (!cv) continue;
+    const c = cv.getContext("2d"), col = colorOf[d.name];
+    c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, 44, 44); c.translate(22, 23); c.rotate(-Math.PI / 2);
+    duckPath(c, 34, { body: col.body, wing: shade(col.body, 0.82), outline: "#1d2330" });
+  }
 }
 
 function draw() {
@@ -238,17 +307,24 @@ function draw() {
   ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 1; ctx.setLineDash([6, 4]);
   ctx.strokeRect(bx, by, (A.width - 2 * m) * view.s, (A.height - 2 * m) * view.s); ctx.setLineDash([]);
   // start poses
-  for (const d of desc.ducks) { const p = d.start_pose; duckShape(p.x, p.y, p.theta, 11, null, colorOf[d.name], [3, 3]); }
+  const L = Math.max(24, 0.20 * view.s);  // ~20 cm long, but never too small to see
+  for (const d of desc.ducks) { const p = d.start_pose;
+    drawDuck(p.x, p.y, p.theta, L, { ghost: true, outline: colorOf[d.name].ink, dash: [3, 3] }); }
   if (!snap) return;
   for (const d of snap.ducks) {
-    const col = colorOf[d.name], t = trails[d.name] || [];
+    const col = colorOf[d.name].ink, t = trails[d.name] || [];
     ctx.strokeStyle = col; ctx.globalAlpha = 0.35; ctx.lineWidth = 2; ctx.beginPath();
     t.forEach((p, i) => { const [x, y] = toPx(p.x, p.y); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); ctx.globalAlpha = 1;
-    const p = d.pose, size = selected === d.name ? 16 : 13;
-    const fill = d.link !== "online" ? "#9ca3af" : d.trusted ? col : "#d1d5db";
-    duckShape(p.x, p.y, p.theta, size, fill, d.out_of_bounds ? "#ef4444" : "#1d2330", d.trusted ? [] : [4, 3]);
-    const [lx, ly] = toPx(p.x, p.y); ctx.fillStyle = "#1d2330"; ctx.font = "12px system-ui";
-    ctx.fillText(d.name + (d.trusted ? "" : " ?"), lx + 14, ly - 12);
+    const p = d.pose;
+    drawDuck(p.x, p.y, p.theta, L, { ...duckStyle(d), ring: selected === d.name ? "#2563eb" : null });
+    const [lx, ly] = toPx(p.x, p.y); ctx.font = "12px system-ui";
+    const label = `${d.name} · ${d.source === "real" ? "實機" : "虛擬"}${d.trusted ? "" : " ?"}`;
+    const tw = ctx.measureText(label).width;
+    let tx = lx + 0.55 * L, ty = ly - 0.55 * L;
+    if (tx + tw + 4 > w) tx = lx - 0.55 * L - tw;  // keep the label on the canvas
+    ty = Math.max(14, Math.min(w - 4, ty));
+    ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.fillRect(tx - 3, ty - 12, tw + 6, 16);
+    ctx.fillStyle = d.source === "real" ? "#1d2330" : "#6d28d9"; ctx.fillText(label, tx, ty);
   }
   if (drag) { const [x0, y0] = toPx(drag.x0, drag.y0), [x1, y1] = toPx(drag.x1, drag.y1);
     ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); }

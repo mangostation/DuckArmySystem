@@ -243,3 +243,66 @@ async def test_stop_latches_until_rearm_even_if_firmware_would_keep_driving():
         await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.8)
         await asyncio.sleep(0.3)
         assert rig.sims[0].true_pose.y > y0 + 0.08
+
+
+def _cfg(ducks, margin=0.1):
+    return parse_config({"arena": {"width": 2.0, "height": 2.0, "boundary_margin": margin},
+                         "duck": ducks})
+
+
+@run_async
+async def test_virtual_only_duck_uses_built_in_sim():
+    cfg = _cfg([{"name": "v", "model": "inhouse", "start_pose": [1.0, 0.5, 90],
+                 "linear_speed": 0.2}])
+    fleet = Fleet(cfg, sim_realistic=False)
+    await fleet.start()
+    try:
+        drv = fleet.drivers["v"]
+        assert drv.source == "sim" and not drv.cfg.has_real
+        await wait_until(lambda: drv.online)
+        await fleet.arm("v")
+        await drive(fleet, "v", BodyVelocity(vx=0.2), 1.0)
+        await asyncio.sleep(0.4)
+        assert drv.pose.y > 0.6
+        with pytest.raises(DriverError):
+            await fleet.set_source("v", "real")  # no host configured
+    finally:
+        await fleet.close()
+
+
+@run_async
+async def test_switch_real_to_virtual_and_back():
+    real = SimDuck("r", Pose(1.0, 0.5, math.pi / 2), 0, realistic=False, firmware="studio")
+    await real.start()
+    cfg = _cfg([{"name": "r", "model": "wonderduck", "host": "127.0.0.1", "port": real.port,
+                 "start_pose": [1.0, 0.5, 90], "linear_speed": 0.2}])
+    fleet = Fleet(cfg, sim_realistic=False)
+    await fleet.start()
+    drv = fleet.drivers["r"]
+    try:
+        await wait_until(lambda: drv.online)
+        assert drv.source == "real" and real.sessions  # connected to the "real" duck
+
+        await fleet.arm("r")
+        with pytest.raises(DriverError):
+            await fleet.set_source("r", "sim")  # must stop first
+        await fleet.stop("r")
+
+        await fleet.set_source("r", "sim")
+        await wait_until(lambda: drv.online and drv.source == "sim")
+        await wait_until(lambda: not real.sessions)  # real duck's single session released
+        assert drv.link == "online" and drv.estimator.trusted  # a switch is not "Lost"
+        assert not drv.can_move  # must re-arm after switching
+        await fleet.arm("r")
+        await drive(fleet, "r", BodyVelocity(vx=0.2), 1.0)
+        await asyncio.sleep(0.4)
+        assert fleet.sims["r"].true_pose.y > 0.6  # the virtual duck walked...
+        assert real.true_pose.y == pytest.approx(0.5, abs=1e-6)  # ...the real one did not
+
+        await fleet.stop("r")
+        await fleet.set_source("r", "real")
+        await wait_until(lambda: drv.online and real.sessions)
+        assert drv.pose.y == pytest.approx(0.5)  # back at the Start Pose
+    finally:
+        await fleet.close()
+        await real.stop()
