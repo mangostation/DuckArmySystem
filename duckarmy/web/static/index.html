@@ -109,6 +109,17 @@ async function act(op, args, okText) {
 // ---------------------------------------------------------------- cards
 const deg = r => r * 180 / Math.PI;
 const f2 = v => (v == null ? "—" : Number(v).toFixed(2));
+// Motor temperature: the duck reports its hottest motor. Servos lose torque when hot.
+const TEMP_WARN_C = 70, TEMP_BAD_C = 80;
+const MOTOR_LABELS = { head_yaw: "頭部左右", head_pitch: "頭部上下",
+  left_hip_yaw: "左髖旋轉", left_hip_roll: "左髖側擺", left_hip_pitch: "左髖前後", left_knee: "左膝", left_ankle: "左踝",
+  right_hip_yaw: "右髖旋轉", right_hip_roll: "右髖側擺", right_hip_pitch: "右髖前後", right_knee: "右膝", right_ankle: "右踝" };
+function motorTemp(s) {
+  if (s.motor_temp_c == null) return "—";
+  const t = s.motor_temp_c, name = MOTOR_LABELS[s.motor_name] || s.motor_name || `#${s.motor_id}`;
+  const text = `${name} ${Math.round(t)}°C`;
+  return t >= TEMP_BAD_C ? pill(text + " 過熱", "bad") : t >= TEMP_WARN_C ? pill(text + " 偏熱", "warn") : text;
+}
 const SKILL_LABELS = { sit_toggle: "坐下／站起", stand_up: "跌倒起身" };
 const POSTURE_LABELS = { limp: "未上力", sitting: "坐著", standing_up: "站起中", standing: "站著",
   sitting_down: "坐下中", fallen: "跌倒", getting_up: "起身中" };
@@ -134,6 +145,7 @@ function buildCards() {
       <div class="row">
         <button class="primary" data-a="arm">啟動</button>
         <button class="danger" data-a="stop">停止</button>
+        ${d.can_rest ? `<button data-a="rest" title="先坐下，再關閉所有馬達扭力；按「啟動」恢復站立">馬達卸力</button>` : ""}
         <button data-a="select">選為遙控</button>
         <button data-a="reset">回起始姿態</button>
         <button data-a="correct">地圖校正</button>
@@ -154,8 +166,13 @@ function buildCards() {
 async function onCardAction(name, ev) {
   const a = ev.target.dataset && ev.target.dataset.a; if (!a) return;
   const card = document.getElementById(`card-${name}`);
-  if (a === "arm") { toast(`${name}：啟動中…（請確認現場已清空）`); await act("arm", { duck: name }, `${name} 已啟動`); }
+  if (a === "arm") {
+    const d = snap && snap.ducks.find(d => d.name === name), t = d && d.status.motor_temp_c;
+    if (t != null && t >= TEMP_BAD_C && !confirm(`${name} 的馬達 ${Math.round(t)}°C，過熱時扭力會下降，也傷馬達。\n建議先讓它坐下或關機降溫。還是要啟動嗎？`)) return;
+    toast(`${name}：啟動中…（請確認現場已清空）`); await act("arm", { duck: name }, `${name} 已啟動`);
+  }
   if (a === "stop") await act("stop", { duck: name }, `${name} 已停止`);
+  if (a === "rest") await act("rest", { duck: name }, `${name} 卸力中：會先坐下，按「啟動」恢復站立`);
   if (a === "select") { selected = selected === name ? null : name; updateCards(); }
   if (a === "skill") {
     const label = ev.target.textContent;
@@ -230,10 +247,13 @@ function updateCards() {
     const cv = s.current_velocity;
     card.querySelector("[data-k=grid]").innerHTML = [
       ["輸入就緒", yesno(c.armed)], ["控制權", yesno(d.owns_control)], ["控制來源", c.control_owner ?? c.human_owner ?? "—"],
+      ...(s.rest_phase && s.rest_phase !== "idle"
+        ? [["卸力", { resting: "卸力中…", rested: "已卸力", failed: pill("失敗", "bad") }[s.rest_phase] || s.rest_phase]] : []),
       ["健康", yesno(s.healthy)], ["運動啟用", yesno(s.motion_enabled)], ["跌倒", yesno(s.fallen)],
       ...(s.posture ? [["姿勢", POSTURE_LABELS[s.posture] || s.posture]] : []),
       ["電量", s.battery_percent != null ? Math.round(s.battery_percent) + "%"
         : s.battery_volts != null ? s.battery_volts.toFixed(2) + " V" : "—"],
+      ["馬達溫度", motorTemp(s)],
       ["status 頻率", d.status_hz ? d.status_hz.toFixed(1) + " Hz" : "—"],
       ["速度回報", cv ? cv.map(v => v.toFixed(2)).join(", ") : "—"],
     ].map(([k, v]) => `<div><span>${k}</span> ${v}</div>`).join("");

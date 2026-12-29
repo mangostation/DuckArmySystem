@@ -26,7 +26,7 @@ port = 28081               # 埠轉發的監聽埠
 device_port = 8081         # 鴨子本身的控制埠
 start_pose = [0.4, 0.4, 90]
 linear_speed = 0.10        # m/s，搖桿滿檔對應的速度上限（Studio 允許 0–0.40）
-turn_speed = 0.30          # rad/s（裝置允許 0–1.00）
+turn_speed = 0.80          # rad/s（裝置允許 0–1.00）。0.30 時原地轉不動（步態有門檻），先試 0.80
 # ---- 以下為待實測校準的假設值 ----
 lateral_stick_sign = -1.0  # 假設 left_x > 0 = 往右橫移
 turn_stick_sign = -1.0     # 假設 right_x > 0 = 往右轉

@@ -35,7 +35,8 @@ CONTROLS_FIELDS = ("human_connected", "armed", "control_owned", "control_owner",
 STATUS_FIELDS = ("posture", "skills", "robotd_connected", "healthy", "health_degraded", "health_reason",
                  "motion_enabled", "motion_homed", "rest_phase", "fallen", "limp",
                  "battery_percent", "battery_volts", "current_velocity", "imu_quat",
-                 "tracking_phase", "obstacle_active")
+                 "tracking_phase", "obstacle_active",
+                 "motor_name", "motor_id", "motor_temp_c")  # WonderDuck: its hottest motor
 
 
 class DriverError(Exception):
@@ -359,12 +360,15 @@ class DuckDriver:
             return
         if self.status.get("healthy") is False:
             raise DriverError(self.status.get("health_reason") or "設備未通過健康檢查")
+        if self.status.get("rest_phase") == "resting":
+            raise DriverError("正在卸力，請等它完成再啟動")
         if not self.device_can_move:  # already standing and ready: only the latch needs clearing
             await self._wait_until(lambda: self.controls.get("armed") is True, 5, "輸入通道就緒")
             res = await self._action("manual_prepare_drive", 10)
             if res.get("accepted") is not True:
                 raise DriverError(res.get("reason") or "啟動請求被拒絕")
-            await self._wait_until(lambda: self.device_can_move, 8, "等待可運動狀態")
+            # from rest the duck has to stand up first, which takes longer than enabling
+            await self._wait_until(lambda: self.device_can_move, 15, "等待可運動狀態")
         lin, turn = self.cfg.linear_speed, self.cfg.turn_speed
         await self._send(set_speed_msg(lin, turn))
         await self._wait_until(
@@ -383,6 +387,30 @@ class DuckDriver:
             raise DriverError("啟動途中失去可運動狀態")
         self.halted = False
         self.event("已啟動")
+
+    @property
+    def can_rest(self) -> bool:
+        """WonderDuck has a rest action (Studio's 休息: sit down, then motor torque off)."""
+        return self.cfg.model != "inhouse"
+
+    async def rest(self) -> None:
+        """Motors off (Studio's 休息卸力): the duck sits down first, then releases torque.
+
+        Latches like a stop; Arm brings it back up (manual_prepare_drive).
+        """
+        if not self.can_rest:
+            raise DriverError("這隻鴨子沒有卸力功能")
+        if not self.online:
+            raise DriverError("未連線")
+        self.halted = True
+        self.clear_command()
+        res = await self._action("rest", 5)
+        if res.get("accepted") is not True:
+            raise DriverError(res.get("reason") or "卸力被拒絕")
+        # until status shows the rest, Arm would think the duck is still standing
+        await self._wait_until(lambda: self.status.get("rest_phase") not in (None, "idle")
+                               or self.status.get("motion_enabled") is False, 3, "等待卸力開始")
+        self.event("卸力：坐下後關閉馬達扭力；按「啟動」恢復站立")
 
     async def stop(self) -> bool:
         """Latch, zero the command and send the device-level stop. Returns whether it was accepted."""
@@ -460,6 +488,7 @@ class DuckDriver:
             "host": f"{self.cfg.host}:{self.cfg.port}" if self.cfg.host else None,
             "source": self.source,
             "has_real": self.cfg.has_real,
+            "can_rest": self.can_rest,
             "link": self.link,
             "can_move": self.can_move,
             "halted": self.halted,

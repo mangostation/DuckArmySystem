@@ -32,6 +32,7 @@ INPUT_REQUIRED = {"type", "seq", "left_x", "left_y", "right_x", "right_y", "left
 INPUT_OPTIONAL = {"head_stick", "mouth_held", "mouth_auto", "mouth_cancel"}
 INPUT_TIMEOUT_S = 0.15
 ENABLE_DELAY_S = 1.0
+REST_TIME_S = 1.5  # WonderDuck rest: sits down (resting), then torque off (rested)
 POSTURE_TIME_S = 1.0  # in-house duck: time to stand up, sit down or get up
 INHOUSE_LIMITS = {"max_linear_speed": 0.20, "max_turn_speed": 1.00}
 INHOUSE_SKILLS = ["sit_toggle", "stand_up"]
@@ -102,6 +103,8 @@ class SimDuck:
         self._runner: web.AppRunner | None = None
         self._tasks: list[asyncio.Task] = []
         self._enable_at: float | None = None
+        self.rest_phase = "idle"  # WonderDuck: idle / resting / rested
+        self._rested_at: float | None = None
 
     def reset(self, pose: Pose) -> None:
         """Put the duck back at pose, standing still and not yet enabled (like after a restart)."""
@@ -113,6 +116,7 @@ class SimDuck:
         self.fallen = False
         self.posture = "limp"
         self._posture_done = None
+        self.rest_phase, self._rested_at = "idle", None
 
     @property
     def inhouse(self) -> bool:
@@ -218,11 +222,12 @@ class SimDuck:
         return {
             "robotd_connected": True, "healthy": self.healthy, "health_degraded": False,
             "motion_enabled": self.motion_enabled, "motion_homed": self.motion_homed,
-            "rest_phase": "idle", "robot_mode": "walk", "policy": "sim",
-            "fallen": self.fallen, "limp": False,
+            "rest_phase": self.rest_phase, "robot_mode": "walk", "policy": "sim",
+            "fallen": self.fallen, "limp": self.rest_phase == "rested",
             "battery_volts": round(7.0 + 1.4 * self.battery_percent / 100, 2),
             "battery_percent": round(self.battery_percent),
             "skills": list(WONDERDUCK_SKILLS) if self.firmware == "studio" else [],
+            "motor_name": "right_knee", "motor_id": 13, "motor_temp_c": 45.0,  # hottest motor
             "current_velocity": [self.vel[0] + noise(), self.vel[1] + noise(), self.vel[2] + noise()],
             "imu_gyro": [0.0, 0.0, self.vel[2] * self.efficiency[2]],
             "imu_quat": quat_from_yaw(self._imu_yaw()),
@@ -252,6 +257,8 @@ class SimDuck:
             if self._enable_at is not None and now >= self._enable_at:
                 self.motion_enabled = self.motion_homed = True
                 self._enable_at = None
+            if self._rested_at is not None and now >= self._rested_at:
+                self.rest_phase, self._rested_at = "rested", None
             if self._posture_done is not None and now >= self._posture_done[1]:
                 self.posture = self._posture_done[0]
                 self.fallen = self.posture == "fallen"
@@ -378,11 +385,21 @@ class SimDuck:
                 reason = "其他控制來源占用中"
             elif not self.healthy:
                 reason = "設備未通過健康檢查"
+            elif self.rest_phase == "resting":
+                reason = "正在休息"
             else:
                 self.owner = s
+                self.rest_phase, self._rested_at = "idle", None  # from rested: stand back up
                 if not self.motion_enabled:
                     self._enable_at = self._now() + ENABLE_DELAY_S
                 accepted, reason = True, "enabled — driving"
+        elif name == "rest":
+            # sit down, then all motor torque off; manual_prepare_drive stands it back up
+            self.vel = [0.0, 0.0, 0.0]
+            self.motion_enabled = self.motion_homed = False
+            self._enable_at = None
+            self.rest_phase, self._rested_at = "resting", self._now() + REST_TIME_S
+            accepted = True
         elif name == "stop":
             # doc: stop ends the control intent. Current firmware (studio) only stops the current
             # motion; Studio keeps driving afterwards without a new manual_prepare_drive.

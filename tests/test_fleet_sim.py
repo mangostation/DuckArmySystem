@@ -374,3 +374,20 @@ async def test_rejected_action_fails_at_once_and_does_not_block_stop():
             await d._action("sit_toggle", 5)
         assert asyncio.get_running_loop().time() - t0 < 1.0
         assert await d.stop() is True
+
+
+@run_async
+async def test_rest_releases_motors_and_arm_stands_back_up():
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        d = rig.drv()
+        await rig.fleet.arm("d0")
+        await rig.fleet.rest("d0")
+        assert d.halted and not d.can_move
+        with pytest.raises(DriverError, match="卸力"):  # still sitting down
+            await d.arm()
+        await wait_until(lambda: d.status.get("rest_phase") == "rested" and d.status.get("limp") is True)
+        await rig.fleet.arm("d0")
+        assert d.can_move and d.status.get("rest_phase") == "idle"
+        await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.8)
+        await asyncio.sleep(0.4)
+        assert d.pose.y > 0.55

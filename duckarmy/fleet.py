@@ -111,6 +111,10 @@ class Fleet:
             raise FleetError("測試動作執行中，請先停止")
         return await self.driver(name).skill(skill)
 
+    async def rest(self, name: str) -> None:
+        await self._cancel_maneuver(name)
+        await self.driver(name).rest()
+
     def reset_pose(self, name: str, pose: Pose | None = None) -> None:
         drv = self.driver(name)
         drv.reset_pose(pose)
@@ -218,7 +222,7 @@ class Fleet:
             "arena": {"width": a.width, "height": a.height, "boundary_margin": a.boundary_margin},
             "maneuvers": [{"name": m.name, "label": m.label} for m in MANEUVERS.values()],
             "ducks": [{"name": d.name, "model": d.model, "start_pose": d.start_pose.to_dict(),
-                       "has_real": d.has_real, "can_strafe": d.can_strafe,
+                       "has_real": d.has_real, "can_strafe": d.can_strafe, "can_rest": d.model != "inhouse",
                        "linear_speed": d.linear_speed, "turn_speed": d.turn_speed}
                       for d in self.cfg.ducks],
         }
