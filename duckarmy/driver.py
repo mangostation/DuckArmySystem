@@ -262,7 +262,13 @@ class DuckDriver:
             if fut is not None and not fut.done():
                 fut.set_result(msg)
         elif kind == "error":
-            self._set_error(str(msg.get("message", "設備返回錯誤")))
+            text = str(msg.get("message", "設備返回錯誤"))
+            # Studio firmware rejects a bad action with an error, not an action_result:
+            # fail the pending action it names instead of waiting for its timeout.
+            for name, fut in list(self._pending_by_name.items()):
+                if f"`{name}`" in text and not fut.done():
+                    fut.set_exception(DriverError(f"{name}：{text}"))
+            self._set_error(text)
             return
         # unknown types and fields are tolerated, as the protocol requires
 
@@ -365,7 +371,8 @@ class DuckDriver:
             lambda: abs((self.controls.get("linear_speed") or -1) - lin) < 1e-6
             and abs((self.controls.get("turn_speed") or -1) - turn) < 1e-6,
             3, "速度上限設定")
-        if self.cfg.center_head_on_arm:
+        # Only the old doc has center_head; current firmware rejects it as an unknown variant
+        if self.cfg.center_head_on_arm and self.cfg.firmware == "doc":
             try:
                 res = await self._action("center_head", 3)
                 if res.get("accepted") is not True:
@@ -404,7 +411,12 @@ class DuckDriver:
         if name not in (self.status.get("skills") or []):
             raise DriverError(f"這隻鴨子沒有回報 {name} 技能")
         self.clear_command()
-        res = await self._action(name, 5)
+        # WonderDuck runs skills through gamepad buttons: controls.bindings maps a button
+        # ("a", "b", ...) to a skill, and the action name is the button. In-house ducks
+        # (docs/inhouse-duck-api.md) take the skill name itself.
+        bindings = self.controls.get("bindings") or {}
+        button = next((b for b, skill in bindings.items() if skill == name), None)
+        res = await self._action(button or name, 5)
         if res.get("accepted") is not True:
             raise DriverError(res.get("reason") or f"{name} 被拒絕")
         self.event({"sit_toggle": "坐下／站起", "stand_up": "跌倒起身"}[name] + "：已開始")

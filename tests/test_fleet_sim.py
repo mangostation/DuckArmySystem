@@ -189,7 +189,9 @@ async def test_studio_firmware_arms_and_moves_with_minimal_input():
     """Current firmware: one session, no control_owned, rejects extra input fields."""
     async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
         assert "control_owned" not in rig.drv().controls
+        rig.drv().cfg.center_head_on_arm = True  # current firmware has no center_head: must not be sent
         await rig.fleet.arm("d0")
+        assert not any("center_head" in t or "頭部回中" in t for _, t in rig.drv().events)
         await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 1.0)
         await asyncio.sleep(0.4)
         assert rig.drv().pose.y > 0.6
@@ -346,3 +348,29 @@ async def test_inhouse_duck_follows_its_api_spec():
         assert drv.can_move
     finally:
         await fleet.close()
+
+
+@run_async
+async def test_wonderduck_skill_goes_through_its_button():
+    """Current firmware has no sit_toggle action: the skill runs via the button bound to it."""
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        await rig.fleet.arm("d0")
+        d = rig.drv()
+        assert d.controls["bindings"]["a"] == "sit_toggle"
+        res = await d.skill("sit_toggle")
+        assert res["accepted"] is True
+        assert d.last_error is None
+        with pytest.raises(DriverError):  # not in this duck's skills
+            await d.skill("stand_up")
+
+
+@run_async
+async def test_rejected_action_fails_at_once_and_does_not_block_stop():
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        await rig.fleet.arm("d0")
+        d = rig.drv()
+        t0 = asyncio.get_running_loop().time()
+        with pytest.raises(DriverError, match="unknown variant"):
+            await d._action("sit_toggle", 5)
+        assert asyncio.get_running_loop().time() - t0 < 1.0
+        assert await d.stop() is True

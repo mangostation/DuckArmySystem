@@ -20,6 +20,7 @@ from websockets.exceptions import ConnectionClosed
 
 from .config import load_config
 from .fleet import Fleet
+from .netfind import find_ip, locate_ducks, normalize_mac
 from .geometry import yaw_from_quat
 from .recorder import Recorder, _redact
 from .sim import SimDuck
@@ -45,6 +46,7 @@ async def start_sims(cfg, realistic: bool, firmware: str | None = None) -> list[
 
 async def cmd_serve(args) -> None:
     cfg = load_config(args.config)
+    await asyncio.to_thread(locate_ducks, cfg)
     recorder = Recorder(cfg.log_dir)
     fleet = Fleet(cfg, recorder, sim_realistic=not args.ideal)
     await fleet.start()
@@ -135,6 +137,15 @@ async def _probe_control(url: str, args) -> None:
                       f"  gyro {s.get('imu_gyro')}")
 
 
+async def cmd_locate(args) -> None:
+    if args.mac:
+        ip = await asyncio.to_thread(find_ip, normalize_mac(args.mac))
+        print(ip or f"找不到 MAC {args.mac}")
+        return
+    cfg = load_config(args.config)
+    await asyncio.to_thread(locate_ducks, cfg, not args.check)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="duckarmy")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -150,8 +161,13 @@ def main() -> None:
     pr.add_argument("--port", type=int, default=8081)
     pr.add_argument("--seconds", type=float, default=3.0)
     pr.add_argument("--watch", action="store_true")
+    lo = sub.add_parser("locate", help="用 MAC 找鴨子的 IP，並更新 Windows 埠轉發")
+    g = lo.add_mutually_exclusive_group(required=True)
+    g.add_argument("--config", help="處理設定檔裡所有有 mac 的鴨子")
+    g.add_argument("--mac", help="只查這個 MAC 的 IP")
+    lo.add_argument("--check", action="store_true", help="只檢查，不更新埠轉發")
     args = p.parse_args()
-    runner = {"serve": cmd_serve, "sim": cmd_sim, "probe": cmd_probe,
+    runner = {"serve": cmd_serve, "sim": cmd_sim, "probe": cmd_probe, "locate": cmd_locate,
               "demo": cmd_serve}[args.cmd]
     try:
         asyncio.run(runner(args))

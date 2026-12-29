@@ -12,6 +12,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
 from .geometry import Pose
+from .netfind import normalize_mac
 
 DUCK_MODELS = ("wonderduck", "inhouse", "sim")
 YAW_SOURCES = ("imu_quat", "velocity")
@@ -26,6 +27,12 @@ class DuckConfig:
     # Real duck address; leave host out for a duck that is virtual-only (e.g. not built yet).
     host: str | None = None
     port: int = 8081
+    # The duck's Wi-Fi MAC. When given, the controller looks the IP up at start-up
+    # (duckarmy/netfind.py), since the hotspot cannot reserve addresses.
+    mac: str | None = None
+    # host:port is a Windows portproxy listener; keep its target at <IP found by mac>:device_port
+    via_portproxy: bool = False
+    device_port: int = 8081
     # "real" or "sim" (the built-in Simulated Duck). Defaults to real when a host is given.
     # The operator can switch it at run time from the web map.
     source: str = ""
@@ -40,13 +47,14 @@ class DuckConfig:
     # Use a negative value if the duck reports that axis with the opposite sign.
     velocity_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     yaw_source: str = "imu_quat"
+    # Send center_head after arming. Only the doc firmware has it; ignored for studio.
     center_head_on_arm: bool = False
     # Protocol dialect, see protocol.FIRMWARES: "studio" (current firmware, the reference) or "doc"
     firmware: str = "studio"
 
     @property
     def has_real(self) -> bool:
-        return bool(self.host)
+        return bool(self.host or self.mac)
 
     @property
     def can_strafe(self) -> bool:
@@ -116,13 +124,17 @@ def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
         raw["start_pose"] = _parse_pose(raw["start_pose"])
         if "velocity_scale" in raw:
             raw["velocity_scale"] = tuple(float(v) for v in raw["velocity_scale"])
+        if raw.get("mac"):
+            raw["mac"] = normalize_mac(raw["mac"])
         duck = DuckConfig(**raw)
         if not duck.source:
-            duck.source = "real" if duck.host else "sim"
+            duck.source = "real" if duck.has_real else "sim"
         if duck.source not in ("real", "sim"):
             raise ValueError(f"duck {duck.name}: source must be real or sim")
-        if duck.source == "real" and not duck.host:
-            raise ValueError(f"duck {duck.name}: source = real needs a host")
+        if duck.source == "real" and not duck.has_real:
+            raise ValueError(f"duck {duck.name}: source = real needs a host or mac")
+        if duck.via_portproxy and not duck.mac:
+            raise ValueError(f"duck {duck.name}: via_portproxy needs a mac")
         if duck.model not in DUCK_MODELS:
             raise ValueError(f"duck {duck.name}: model must be one of {DUCK_MODELS}")
         if duck.firmware not in ("studio", "doc"):

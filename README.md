@@ -52,13 +52,15 @@ curl -sSfL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python
    ```
    netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=28081 connectaddress=<鴨子 IP> connectport=8081
    ```
-   鴨子換 IP 時，先用 `netsh interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=28081` 刪掉舊規則再重建。
+   熱點不能保留 IP，鴨子每次開機的 IP 可能不同，所以設定檔用 `mac` 認鴨子：`serve` 啟動時會從 Windows 的鄰居表找出目前的 IP，
+   埠轉發還指向舊 IP 就自動更新（Windows 會跳 UAC 視窗，按「是」）。也可以單獨執行：
+   `.venv/bin/python -m duckarmy locate --config config/real.toml`（加 `--check` 只檢查不改；`locate --mac <MAC>` 只查 IP）。
 1. **只讀檢查**（不送任何指令）：
    ```bash
    .venv/bin/python -m duckarmy probe 127.0.0.1 --port 28081
    ```
    目前的韌體沒有 `/health`，那幾行顯示 404 是正常的。記下 status 的推送頻率，並確認 `current_velocity` 和 `imu_quat` 都有回報。
-2. **確認 IMU 裝在頭上還是身上**：Studio 和 `probe` 不能同時連線，所以改成在鴨子休息時執行 `probe --watch`，用手轉動整隻鴨子，再單獨轉頭，看 yaw 是否只跟著身體變。如果轉頭時 yaw 也跟著變，就保持 `center_head_on_arm = true`，走路時不要動頭；若還是不可靠，把 `yaw_source` 改成 `"velocity"`。
+2. **確認 IMU 裝在頭上還是身上**：Studio 和 `probe` 不能同時連線，所以改成在鴨子休息時執行 `probe --watch`，用手轉動整隻鴨子，再單獨轉頭，看 yaw 是否只跟著身體變。如果轉頭時 yaw 也跟著變，走路時就不要動頭（目前韌體沒有頭部回中的指令）；若還是不可靠，把 `yaw_source` 改成 `"velocity"`。
 3. **確認方向**：先關掉所有 Studio 頁面。把鴨子放在 `config/real.toml` 設定的起始姿態上，然後執行：
    ```bash
    .venv/bin/python -m duckarmy serve --config config/real.toml

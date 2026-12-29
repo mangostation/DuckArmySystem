@@ -35,6 +35,13 @@ ENABLE_DELAY_S = 1.0
 POSTURE_TIME_S = 1.0  # in-house duck: time to stand up, sit down or get up
 INHOUSE_LIMITS = {"max_linear_speed": 0.20, "max_turn_speed": 1.00}
 INHOUSE_SKILLS = ["sit_toggle", "stand_up"]
+# Real WonderDuck (studio firmware): skills run through buttons, and actions are a fixed set
+WONDERDUCK_BINDINGS = {"a": "sit_toggle", "b": "ground_pick", "x": "roulade", "y": "headstand",
+                       "lb": "kick_left", "rb": "kick_right"}
+WONDERDUCK_SKILLS = ["kick_left", "kick_right", "ground_pick", "sit_toggle"]
+STUDIO_ACTIONS = ["init", "prepare_drive", "manual_prepare_drive", "toggle_policy", "drive_mode",
+                  "head_mode", "head_drive_mode", "body_pose_mode", "a", "b", "x", "y", "lb", "rb",
+                  "home", "rest", "shutdown", "stop", "relax"]
 TRANSITIONS = ("standing_up", "sitting_down", "getting_up")
 
 
@@ -181,6 +188,8 @@ class SimDuck:
         if self.firmware == "studio":
             del controls["control_owned"], controls["control_owner"]
             controls["human_owner"] = "web" if (owner is not None or self.inhouse) else None
+            if not self.inhouse:
+                controls["bindings"] = dict(WONDERDUCK_BINDINGS)
         return controls
 
     def _imu_yaw(self) -> float:
@@ -213,7 +222,7 @@ class SimDuck:
             "fallen": self.fallen, "limp": False,
             "battery_volts": round(7.0 + 1.4 * self.battery_percent / 100, 2),
             "battery_percent": round(self.battery_percent),
-            "skills": [],
+            "skills": list(WONDERDUCK_SKILLS) if self.firmware == "studio" else [],
             "current_velocity": [self.vel[0] + noise(), self.vel[1] + noise(), self.vel[2] + noise()],
             "imu_gyro": [0.0, 0.0, self.vel[2] * self.efficiency[2]],
             "imu_quat": quat_from_yaw(self._imu_yaw()),
@@ -354,6 +363,11 @@ class SimDuck:
                               if extra else "action 欄位無效")
             return
         name = msg["name"]
+        if self.firmware == "studio" and not self.inhouse and name not in STUDIO_ACTIONS:
+            # current firmware: a fixed set of actions; skills go through buttons (a, b, ...)
+            await self._error(s, f"invalid control message: unknown variant `{name}`, expected one of "
+                              + ", ".join(f"`{a}`" for a in STUDIO_ACTIONS))
+            return
         accepted, reason = False, None
         if self.inhouse:
             accepted, reason = self._inhouse_action(s, name)
@@ -379,6 +393,12 @@ class SimDuck:
         elif name == "center_head":
             accepted = self.owner is s
             reason = None if accepted else "運動控制未就緒"
+        elif self.firmware == "studio" and name in WONDERDUCK_BINDINGS:
+            # a button press runs its bound skill; the sim only acknowledges it
+            accepted = self.owner is s
+            reason = None if accepted else "運動控制未就緒"
+            if accepted:
+                self.vel = [0.0, 0.0, 0.0]
         elif name == "drive_mode":
             await self._push_controls(s, force=True)
             return

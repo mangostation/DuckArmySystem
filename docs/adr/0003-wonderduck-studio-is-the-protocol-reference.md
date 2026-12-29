@@ -10,6 +10,7 @@
 | 連線網址 | `/control?client=app`，可以多條 | `/control`，**同時只允許一條**，第二條會收到「已有其他网页正在控制」後被關閉 |
 | `input` | 可帶 `head_stick`、`mouth_held` | 只收 9 個必填欄位，多帶欄位整幀拒收 |
 | `action` | 可帶 `request_id` | 只收 `name`，回應的 `action_result` 用 `name` 對應，所以同時只送一個 |
+| 技能、頭部 | 有 `center_head` 等動作名稱 | `action.name` 只能是固定清單（`init`、`manual_prepare_drive`、`a`、`b`、`x`、`y`、`lb`、`rb`、`stop`…）；技能要送按鍵名，對應寫在 `controls.bindings`（例如 `a` → `sit_toggle`）。送錯名稱會回 `error`，不會回 `action_result` |
 | 控制權 | `control_owned`、`control_owner` | 只有 `human_owner`（`web`／`gamepad`／null），除了 `gamepad` 都可控制 |
 | `stop` 之後 | 結束控制意圖，要重新啟動 | 只停止目前動作，之後送非零輸入就會繼續走 |
 | 速度上限 | 0.30 m/s | 0.40 m/s |
