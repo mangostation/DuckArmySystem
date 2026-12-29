@@ -412,8 +412,10 @@ class SimDuck:
             reason = None if accepted else "運動控制未就緒"
         elif self.firmware == "studio" and name in WONDERDUCK_BINDINGS:
             # a button press runs its bound skill; the sim only acknowledges it
-            accepted = self.owner is s
-            reason = None if accepted else "運動控制未就緒"
+            skill = WONDERDUCK_BINDINGS[name]
+            accepted = self.owner is s and skill in WONDERDUCK_SKILLS
+            reason = (None if accepted else "運動控制未就緒" if self.owner is not s
+                      else f'no skill named "{skill}"; this robot has ' + ", ".join(WONDERDUCK_SKILLS))
             if accepted:
                 self.vel = [0.0, 0.0, 0.0]
         elif name == "drive_mode":

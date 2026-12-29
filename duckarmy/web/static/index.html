@@ -120,7 +120,10 @@ function motorTemp(s) {
   const text = `${name} ${Math.round(t)}°C`;
   return t >= TEMP_BAD_C ? pill(text + " 過熱", "bad") : t >= TEMP_WARN_C ? pill(text + " 偏熱", "warn") : text;
 }
-const SKILL_LABELS = { sit_toggle: "坐下／站起", stand_up: "跌倒起身" };
+const SKILL_LABELS = { sit_toggle: "坐下／站起", stand_up: "跌倒起身", kick_left: "左踢", kick_right: "右踢",
+  ground_pick: "地面撿取", roulade: "翻滾", headstand: "倒立" };
+// Big moves: ask first, the duck needs clear space around it
+const SKILL_CONFIRM = { roulade: "翻滾", headstand: "倒立" };
 const POSTURE_LABELS = { limp: "未上力", sitting: "坐著", standing_up: "站起中", standing: "站著",
   sitting_down: "坐下中", fallen: "跌倒", getting_up: "起身中" };
 function pill(text, cls) { return `<span class="pill ${cls || ""}">${text}</span>`; }
@@ -175,7 +178,8 @@ async function onCardAction(name, ev) {
   if (a === "rest") await act("rest", { duck: name }, `${name} 卸力中：會先坐下，按「啟動」恢復站立`);
   if (a === "select") { selected = selected === name ? null : name; updateCards(); }
   if (a === "skill") {
-    const label = ev.target.textContent;
+    const label = ev.target.textContent, skill = ev.target.dataset.skill;
+    if (SKILL_CONFIRM[skill] && !confirm(`${name} 要做「${label}」？動作幅度大，請確認周圍至少 1 m 淨空。`)) return;
     await act("skill", { duck: name, name: ev.target.dataset.skill }, `${name}：${label} 已開始`);
   }
   if (a === "src-real" || a === "src-sim") {
@@ -238,7 +242,7 @@ function updateCards() {
     card.querySelector("[data-k=pose]").textContent =
       `x ${f2(p.x)} m   y ${f2(p.y)} m   θ ${deg(p.theta).toFixed(1)}°`;
     const yesno = v => (v === true ? "是" : v === false ? "否" : "—");
-    const skills = (s.skills || []).filter(k => SKILL_LABELS[k]);
+    const skills = (d.skills || []).filter(k => SKILL_LABELS[k]);
     const sk = card.querySelector("[data-k=skills]"), key = skills.join(",");
     if (sk.dataset.key !== key) {
       sk.dataset.key = key;
@@ -253,7 +257,7 @@ function updateCards() {
       ...(s.posture ? [["姿勢", POSTURE_LABELS[s.posture] || s.posture]] : []),
       ["電量", s.battery_percent != null ? Math.round(s.battery_percent) + "%"
         : s.battery_volts != null ? s.battery_volts.toFixed(2) + " V" : "—"],
-      ["馬達溫度", motorTemp(s)],
+      ...(s.motor_temp_c != null ? [["馬達溫度", motorTemp(s)]] : []),
       ["status 頻率", d.status_hz ? d.status_hz.toFixed(1) + " Hz" : "—"],
       ["速度回報", cv ? cv.map(v => v.toFixed(2)).join(", ") : "—"],
     ].map(([k, v]) => `<div><span>${k}</span> ${v}</div>`).join("");

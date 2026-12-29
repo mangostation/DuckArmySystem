@@ -428,7 +428,17 @@ class DuckDriver:
         self.event("已停止" if ok else f"停止被拒：{res.get('reason')}")
         return ok
 
-    UI_SKILLS = ("sit_toggle", "stand_up")  # operator-triggerable skills (posture changes)
+    # Operator-triggerable skills, labels as in WonderDuck Studio. In-house ducks have the first
+    # two (docs/inhouse-duck-api.md); WonderDuck runs its skills through gamepad button bindings.
+    SKILL_LABELS = {"sit_toggle": "坐下／站起", "stand_up": "跌倒起身", "kick_left": "左踢",
+                    "kick_right": "右踢", "ground_pick": "地面撿取", "roulade": "翻滾", "headstand": "倒立"}
+    UI_SKILLS = tuple(SKILL_LABELS)
+
+    @property
+    def available_skills(self) -> list[str]:
+        """Skills this duck reports in status.skills. A button binding alone is not enough: the
+        WonderDuck binds x/y to roulade/headstand but rejects them ("no skill named roulade")."""
+        return [n for n in dict.fromkeys(self.status.get("skills") or []) if n in self.SKILL_LABELS]
 
     async def skill(self, name: str) -> dict:
         """Run a posture skill. Accepted means started; progress shows in status."""
@@ -436,7 +446,7 @@ class DuckDriver:
             raise DriverError(f"不支援的動作：{name}")
         if not self.online:
             raise DriverError("未連線")
-        if name not in (self.status.get("skills") or []):
+        if name not in self.available_skills:
             raise DriverError(f"這隻鴨子沒有回報 {name} 技能")
         self.clear_command()
         # WonderDuck runs skills through gamepad buttons: controls.bindings maps a button
@@ -447,7 +457,7 @@ class DuckDriver:
         res = await self._action(button or name, 5)
         if res.get("accepted") is not True:
             raise DriverError(res.get("reason") or f"{name} 被拒絕")
-        self.event({"sit_toggle": "坐下／站起", "stand_up": "跌倒起身"}[name] + "：已開始")
+        self.event(self.SKILL_LABELS[name] + "：已開始")
         return {"accepted": True, "reason": res.get("reason")}
 
     def set_command(self, cmd: BodyVelocity, ttl: float | None = None) -> None:
@@ -489,6 +499,7 @@ class DuckDriver:
             "source": self.source,
             "has_real": self.cfg.has_real,
             "can_rest": self.can_rest,
+            "skills": self.available_skills,
             "link": self.link,
             "can_move": self.can_move,
             "halted": self.halted,

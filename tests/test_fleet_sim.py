@@ -360,6 +360,13 @@ async def test_wonderduck_skill_goes_through_its_button():
         res = await d.skill("sit_toggle")
         assert res["accepted"] is True
         assert d.last_error is None
+        # only the skills the duck reports: x/y are bound to roulade/headstand, which it lacks
+        assert d.snapshot()["skills"] == ["kick_left", "kick_right", "ground_pick", "sit_toggle"]
+        for skill in ("kick_left", "kick_right", "ground_pick"):
+            assert (await d.skill(skill))["accepted"] is True
+        assert d.last_error is None
+        with pytest.raises(DriverError):
+            await d.skill("roulade")
         with pytest.raises(DriverError):  # not in this duck's skills
             await d.skill("stand_up")
 
