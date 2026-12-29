@@ -1,6 +1,6 @@
 # Duck Army System
 
-這套系統用一個主控端同時控制多隻機器鴨子：發布指令、在 2 m × 2 m 的虛擬地圖上推算每隻鴨子的姿態，並在網頁俯視圖上操作。名詞定義見 [GLOSSARY.md](GLOSSARY.md)，關鍵決策見 [docs/adr/](docs/adr/)。
+這套系統用一個主控端同時控制多隻機器鴨子：發布指令、在 2 m × 2 m 的虛擬地圖上推算每隻鴨子的姿態，並在網頁俯視圖上操作。名詞定義見 [GLOSSARY.md](GLOSSARY.md)，關鍵決策見 [docs/adr/](docs/adr/)，自研鴨子的控制接口規格見 [docs/inhouse-duck-api.md](docs/inhouse-duck-api.md)。
 
 > 協議以 WonderDuck Studio 在目前韌體上的實際行為為準，舊版 API 接口 PDF 只當參考（[ADR 0003](docs/adr/0003-wonderduck-studio-is-the-protocol-reference.md)）。
 

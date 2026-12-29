@@ -111,6 +111,8 @@ class WebServer:
             f.teleop(duck, BodyVelocity(float(msg.get("vx", 0)), float(msg.get("vy", 0)),
                                         float(msg.get("omega", 0))))
             return None
+        if op == "skill":
+            return await f.skill(duck, msg["name"])
         if op == "set_source":
             await f.set_source(duck, msg["source"])
             return None

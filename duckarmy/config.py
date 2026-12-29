@@ -48,6 +48,11 @@ class DuckConfig:
     def has_real(self) -> bool:
         return bool(self.host)
 
+    @property
+    def can_strafe(self) -> bool:
+        """In-house ducks only walk forward/back and turn (docs/inhouse-duck-api.md)."""
+        return self.model != "inhouse"
+
     def control_url_for(self, host: str, port: int) -> str:
         # Studio connects without ?client; the doc's examples use client=app
         query = "?client=app" if self.firmware == "doc" else ""

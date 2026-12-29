@@ -306,3 +306,43 @@ async def test_switch_real_to_virtual_and_back():
     finally:
         await fleet.close()
         await real.stop()
+
+
+@run_async
+async def test_inhouse_duck_follows_its_api_spec():
+    """docs/inhouse-duck-api.md: walk (no strafe), sit_toggle, stand_up, fall latch."""
+    cfg = _cfg([{"name": "ih", "model": "inhouse", "start_pose": [1.0, 0.5, 90],
+                 "linear_speed": 0.2, "turn_speed": 0.6}])
+    fleet = Fleet(cfg, sim_realistic=False)
+    await fleet.start()
+    drv, sim = fleet.drivers["ih"], fleet.sims["ih"]
+    posture = lambda: drv.status.get("posture")  # noqa: E731
+    try:
+        await wait_until(lambda: drv.online and posture() == "limp")
+        assert drv.status["skills"] == ["sit_toggle", "stand_up"]
+
+        await fleet.arm("ih")  # manual_prepare_drive: limp -> standing_up -> standing
+        assert posture() == "standing" and drv.can_move
+
+        await drive(fleet, "ih", BodyVelocity(vx=0.2, vy=0.2), 1.0)  # strafe is dropped
+        await asyncio.sleep(0.4)
+        assert sim.true_pose.y > 0.6 and sim.true_pose.x == pytest.approx(1.0, abs=1e-3)
+
+        await wait_until(lambda: max(map(abs, drv.status["current_velocity"])) < 0.005)
+        await fleet.skill("ih", "sit_toggle")  # rejected while still decelerating, so wait
+        await wait_until(lambda: posture() == "sitting")
+        assert not drv.can_move  # sitting: motion_homed false
+        with pytest.raises(DriverError):
+            await fleet.skill("ih", "stand_up")  # not fallen
+        await fleet.skill("ih", "sit_toggle")
+        await wait_until(lambda: posture() == "standing" and drv.can_move)
+
+        sim.knock_over()
+        await wait_until(lambda: posture() == "fallen" and drv.halted)
+        await fleet.skill("ih", "stand_up")
+        await wait_until(lambda: posture() == "standing")
+        assert not drv.can_move  # the fall latched: operator must re-arm
+        await fleet.arm("ih")
+        assert drv.can_move
+    finally:
+        await fleet.close()

@@ -32,7 +32,7 @@ from .recorder import NullRecorder, Recorder
 
 CONTROLS_FIELDS = ("human_connected", "armed", "control_owned", "control_owner", "human_owner", "mode",
                    "linear_speed", "turn_speed")
-STATUS_FIELDS = ("robotd_connected", "healthy", "health_degraded", "health_reason",
+STATUS_FIELDS = ("posture", "skills", "robotd_connected", "healthy", "health_degraded", "health_reason",
                  "motion_enabled", "motion_homed", "rest_phase", "fallen", "limp",
                  "battery_percent", "battery_volts", "current_velocity", "imu_quat",
                  "tracking_phase", "obstacle_active")
@@ -243,7 +243,12 @@ class DuckDriver:
         if kind in ("lease", "controls") and isinstance(msg.get("controls"), dict):
             self.controls = dict(msg["controls"])
         elif kind == "status" and isinstance(msg.get("status"), dict):
+            was_fallen = self.status.get("fallen") is True
             self.status = dict(msg["status"])
+            if self.status.get("fallen") is True and not was_fallen:
+                self.halted = True  # a fall latches like a stop: re-arm after getting up
+                self._cmd = ZERO
+                self.event("偵測到跌倒，已停止；起身後請再按啟動")
             t = self._now()
             self._status_times.append(t)
             self.estimator.update(t, self.status.get("current_velocity"), self.status.get("imu_quat"))
@@ -388,12 +393,30 @@ class DuckDriver:
         self.event("已停止" if ok else f"停止被拒：{res.get('reason')}")
         return ok
 
+    UI_SKILLS = ("sit_toggle", "stand_up")  # operator-triggerable skills (posture changes)
+
+    async def skill(self, name: str) -> dict:
+        """Run a posture skill. Accepted means started; progress shows in status."""
+        if name not in self.UI_SKILLS:
+            raise DriverError(f"不支援的動作：{name}")
+        if not self.online:
+            raise DriverError("未連線")
+        if name not in (self.status.get("skills") or []):
+            raise DriverError(f"這隻鴨子沒有回報 {name} 技能")
+        self.clear_command()
+        res = await self._action(name, 5)
+        if res.get("accepted") is not True:
+            raise DriverError(res.get("reason") or f"{name} 被拒絕")
+        self.event({"sit_toggle": "坐下／站起", "stand_up": "跌倒起身"}[name] + "：已開始")
+        return {"accepted": True, "reason": res.get("reason")}
+
     def set_command(self, cmd: BodyVelocity, ttl: float | None = None) -> None:
         """Body Velocity Command, held for ttl seconds unless refreshed."""
         lin, turn = self.cfg.linear_speed, self.cfg.turn_speed
+        vy = cmd.vy if self.cfg.can_strafe else 0.0
         self._cmd = BodyVelocity(
             max(-lin, min(lin, cmd.vx)),
-            max(-lin, min(lin, cmd.vy)),
+            max(-lin, min(lin, vy)),
             max(-turn, min(turn, cmd.omega)),
         )
         self._cmd_deadline = self._now() + (self.COMMAND_TTL if ttl is None else ttl)

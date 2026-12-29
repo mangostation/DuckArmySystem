@@ -19,6 +19,8 @@
 
 `duckarmy/sim/` 裡的模擬鴨子（`firmware="studio"`）就是這個子集的參考實作。
 
+自研鴨子的完整規格（只有行走、坐下／站起、跌倒起身，不能橫移，只有身體 IMU）寫在 [docs/inhouse-duck-api.md](../inhouse-duck-api.md)；模擬鴨子的 `model="inhouse"` 照它實作。
+
 ## Consequences
 
 - 自研鴨子的 `imu_quat` 應該裝在身體上，不要像 WonderDuck 那樣可能裝在頭上，這樣推算時不用補償頭部轉動。

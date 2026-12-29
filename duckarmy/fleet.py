@@ -43,7 +43,8 @@ class Fleet:
     async def start(self) -> None:
         for i, (name, drv) in enumerate(self.drivers.items()):
             sim = SimDuck(name, drv.cfg.start_pose, 0, seed=i, realistic=self.sim_realistic,
-                          firmware=drv.cfg.firmware)
+                          firmware=drv.cfg.firmware,
+                          model="inhouse" if drv.cfg.model == "inhouse" else "wonderduck")
             await sim.start()
             self.sims[name] = sim
             drv.sim_port = sim.port
@@ -104,6 +105,11 @@ class Fleet:
             self.sims[name].reset(drv.cfg.start_pose)
         await drv.set_source(source)
         self._out_of_bounds[name] = False
+
+    async def skill(self, name: str, skill: str) -> dict:
+        if name in self._maneuvers:
+            raise FleetError("測試動作執行中，請先停止")
+        return await self.driver(name).skill(skill)
 
     def reset_pose(self, name: str, pose: Pose | None = None) -> None:
         drv = self.driver(name)
@@ -212,7 +218,7 @@ class Fleet:
             "arena": {"width": a.width, "height": a.height, "boundary_margin": a.boundary_margin},
             "maneuvers": [{"name": m.name, "label": m.label} for m in MANEUVERS.values()],
             "ducks": [{"name": d.name, "model": d.model, "start_pose": d.start_pose.to_dict(),
-                       "has_real": d.has_real,
+                       "has_real": d.has_real, "can_strafe": d.can_strafe,
                        "linear_speed": d.linear_speed, "turn_speed": d.turn_speed}
                       for d in self.cfg.ducks],
         }

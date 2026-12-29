@@ -5,7 +5,11 @@ Doubles as the reference implementation for the in-house ducks (ADR 0001).
 firmware="studio" mimics the current WonderDuck firmware as Studio talks to it (the reference,
 ADR 0003): no /health, a single /control session, no control_owned/control_owner (only
 human_owner), input frames with any field beyond the required nine and actions carrying a
-request_id are rejected. firmware="doc" follows the older API document. It is strict where
+request_id are rejected. firmware="doc" follows the older API document.
+
+model="inhouse" follows docs/inhouse-duck-api.md instead of WonderDuck: no strafing, a posture
+state machine (limp/sitting/standing/fallen and the transitions between them) driven by
+manual_prepare_drive, sit_toggle and stand_up. It is strict where
 the real device is strict (unknown fields -> error, seq must increase, 150 ms input timeout) and
 models odometry error: the reported velocity is the gait's intent, the true motion slips.
 """
@@ -28,6 +32,10 @@ INPUT_REQUIRED = {"type", "seq", "left_x", "left_y", "right_x", "right_y", "left
 INPUT_OPTIONAL = {"head_stick", "mouth_held", "mouth_auto", "mouth_cancel"}
 INPUT_TIMEOUT_S = 0.15
 ENABLE_DELAY_S = 1.0
+POSTURE_TIME_S = 1.0  # in-house duck: time to stand up, sit down or get up
+INHOUSE_LIMITS = {"max_linear_speed": 0.20, "max_turn_speed": 1.00}
+INHOUSE_SKILLS = ["sit_toggle", "stand_up"]
+TRANSITIONS = ("standing_up", "sitting_down", "getting_up")
 
 
 def free_port(host: str = "127.0.0.1") -> int:
@@ -53,10 +61,15 @@ class _Session:
 class SimDuck:
     def __init__(self, name: str, start_pose: Pose, port: int, host: str = "127.0.0.1",
                  seed: int | None = 0, realistic: bool = True, status_hz: float = 20.0,
-                 firmware: str = "studio"):
+                 firmware: str = "studio", model: str = "wonderduck"):
         if firmware not in ("studio", "doc"):
             raise ValueError(firmware)
+        if model not in ("wonderduck", "inhouse"):
+            raise ValueError(model)
         self.firmware = firmware
+        self.model = model
+        self.posture = "limp"  # in-house only, see docs/inhouse-duck-api.md section 6
+        self._posture_done: tuple[str, float] | None = None
         self.name = name
         self.host = host
         self.port = port
@@ -91,6 +104,28 @@ class SimDuck:
         self._enable_at = None
         self.owner = None
         self.fallen = False
+        self.posture = "limp"
+        self._posture_done = None
+
+    @property
+    def inhouse(self) -> bool:
+        return self.model == "inhouse"
+
+    def knock_over(self) -> None:
+        """Test hook: the duck falls (in-house posture machine, or the WonderDuck fallen flag)."""
+        self.vel = [0.0, 0.0, 0.0]
+        self._posture_done = None
+        self.posture = "fallen"
+        self.fallen = True
+
+    def _begin(self, transition: str, final: str) -> None:
+        self.posture = transition
+        self._posture_done = (final, self._now() + POSTURE_TIME_S)
+
+    def _can_walk(self) -> bool:
+        if self.inhouse:
+            return self.motion_enabled and self.posture == "standing"
+        return self.motion_enabled and not self.fallen
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -145,7 +180,7 @@ class SimDuck:
         }
         if self.firmware == "studio":
             del controls["control_owned"], controls["control_owner"]
-            controls["human_owner"] = "web" if owner is not None else None
+            controls["human_owner"] = "web" if (owner is not None or self.inhouse) else None
         return controls
 
     def _imu_yaw(self) -> float:
@@ -153,6 +188,24 @@ class SimDuck:
 
     def _status(self) -> dict:
         noise = (lambda: self.rng.gauss(0, 0.002)) if self.realistic else (lambda: 0.0)
+        if self.inhouse:
+            status = {
+                "posture": self.posture,
+                "robotd_connected": True, "healthy": self.healthy,
+                "motion_enabled": self.motion_enabled,
+                "motion_homed": self.posture == "standing",
+                "rest_phase": "idle",
+                "fallen": self.posture in ("fallen", "getting_up"),
+                "limp": not self.motion_enabled,
+                "current_velocity": [self.vel[0] + noise(), 0.0, self.vel[2] + noise()],
+                "imu_quat": quat_from_yaw(self._imu_yaw()),
+                "imu_gyro": [0.0, 0.0, self.vel[2] * self.efficiency[2]],
+                "skills": list(INHOUSE_SKILLS),
+                "battery_volts": round(7.0 + 1.4 * self.battery_percent / 100, 2),
+            }
+            if not self.healthy:
+                status["health_reason"] = "模擬故障"
+            return status
         return {
             "robotd_connected": True, "healthy": self.healthy, "health_degraded": False,
             "motion_enabled": self.motion_enabled, "motion_homed": self.motion_homed,
@@ -190,12 +243,18 @@ class SimDuck:
             if self._enable_at is not None and now >= self._enable_at:
                 self.motion_enabled = self.motion_homed = True
                 self._enable_at = None
+            if self._posture_done is not None and now >= self._posture_done[1]:
+                self.posture = self._posture_done[0]
+                self.fallen = self.posture == "fallen"
+                self._posture_done = None
             target = (0.0, 0.0, 0.0)
             s = self.owner
-            if s is not None and s.armed(now) and self.motion_enabled and not self.fallen:
+            if s is not None and s.armed(now) and self._can_walk():
                 lx, ly, rx = s.sticks
                 lin, turn = self.speed["linear_speed"], self.speed["turn_speed"]
                 target = (ly * lin, -lx * lin, -rx * turn)  # +left_x = right, +right_x = turn right
+                if self.inhouse:
+                    target = (target[0], 0.0, target[2])  # cannot strafe: left_x is ignored
             k = min(1.0, dt / tau)
             self.vel = [v + (t - v) * k for v, t in zip(self.vel, target)]
             e = self.efficiency
@@ -226,9 +285,14 @@ class SimDuck:
         s = _Session(ws, req.query.get("client", "app"))
         self.sessions.add(s)
         s.last_controls = self._controls_for(s)
-        await self._send(s, {"type": "lease", "vision_token": f"sim-{id(s):x}",
-                             "controls": s.last_controls, "head_home_pitch_raw": 1820,
-                             "mouth_sound_clips": []})
+        if self.inhouse:
+            await self._send(s, {"type": "lease", "controls": s.last_controls,
+                                 "limits": dict(INHOUSE_LIMITS), "model": "inhouse",
+                                 "firmware_version": "sim-1.0.0"})
+        else:
+            await self._send(s, {"type": "lease", "vision_token": f"sim-{id(s):x}",
+                                 "controls": s.last_controls, "head_home_pitch_raw": 1820,
+                                 "mouth_sound_clips": []})
         await self._send(s, {"type": "status", "status": self._status()})
         try:
             async for raw in ws:
@@ -291,7 +355,9 @@ class SimDuck:
             return
         name = msg["name"]
         accepted, reason = False, None
-        if name == "manual_prepare_drive":
+        if self.inhouse:
+            accepted, reason = self._inhouse_action(s, name)
+        elif name == "manual_prepare_drive":
             if not s.armed(self._now()):
                 reason = "輸入未就緒"
             elif self.owner is not None and self.owner is not s:
@@ -325,12 +391,59 @@ class SimDuck:
         for other in list(self.sessions):
             await self._push_controls(other)
 
+    def _inhouse_action(self, s: _Session, name: str) -> tuple[bool, str | None]:
+        """docs/inhouse-duck-api.md section 5.2."""
+        moving = any(abs(v) > 0.01 for v in self.vel)
+        if name == "stop":
+            self.vel = [0.0, 0.0, 0.0]
+            return True, None
+        if name == "manual_prepare_drive":
+            if not s.armed(self._now()):
+                return False, "輸入未就緒"
+            if not self.healthy:
+                return False, "設備未通過健康檢查"
+            if self.posture in ("fallen", "getting_up"):
+                return False, "跌倒中，請先 stand_up"
+            if self.posture in TRANSITIONS:
+                return False, "正在變換姿勢"
+            self.owner = s
+            if self.posture in ("limp", "sitting"):
+                self.motion_enabled = True
+                self._begin("standing_up", "standing")
+            return True, None
+        if name == "sit_toggle":
+            if not self.motion_enabled:
+                return False, "馬達未上力"
+            if self.posture in ("fallen", "getting_up"):
+                return False, "跌倒中"
+            if self.posture in TRANSITIONS:
+                return False, "正在變換姿勢"
+            if moving:
+                return False, "行走中，請先停下"
+            if self.posture == "standing":
+                self._begin("sitting_down", "sitting")
+            else:
+                self._begin("standing_up", "standing")
+            return True, None
+        if name == "stand_up":
+            if not self.motion_enabled:
+                return False, "馬達未上力"
+            if self.posture == "getting_up":
+                return False, "正在起身"
+            if self.posture != "fallen":
+                return False, "沒有跌倒，不需要起身"
+            self._begin("getting_up", "standing")
+            self.fallen = False
+            return True, None
+        return False, f"不支援 {name}"
+
     async def _on_set_speed(self, s: _Session, msg: dict) -> None:
         if set(msg) != {"type", "linear_speed", "turn_speed"}:
             await self._error(s, "set_speed 需要 linear_speed 與 turn_speed")
             return
         lin, turn = msg["linear_speed"], msg["turn_speed"]
-        max_lin = 0.40 if self.firmware == "studio" else 0.30
+        max_lin = (INHOUSE_LIMITS["max_linear_speed"] if self.inhouse
+                   else 0.40 if self.firmware == "studio" else 0.30)
         if not (isinstance(lin, (int, float)) and 0 <= lin <= max_lin
                 and isinstance(turn, (int, float)) and 0 <= turn <= 1.0):
             await self._error(s, "速度超出範圍")

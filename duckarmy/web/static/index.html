@@ -62,7 +62,7 @@
   <section id="mapWrap">
     <canvas id="map"></canvas>
     <div class="hint">
-      遙控選中的鴨子：<kbd>W</kbd>/<kbd>S</kbd> 前進／後退，<kbd>A</kbd>/<kbd>D</kbd> 左／右橫移，<kbd>Q</kbd>/<kbd>E</kbd> 左／右轉，放開即歸零。
+      遙控選中的鴨子：<kbd>W</kbd>/<kbd>S</kbd> 前進／後退，<kbd>Q</kbd>/<kbd>E</kbd> 左／右轉，<kbd>A</kbd>/<kbd>D</kbd> 左／右橫移（不能橫移的自研鴨子則是左／右轉），放開即歸零。
       <kbd>空白鍵</kbd> 全體停止，<kbd>Esc</kbd> 停止選中的鴨子。<br>
       校正：按卡片上的「地圖校正」，在地圖上按下位置、拖向鴨子面對的方向後放開。
     </div>
@@ -109,13 +109,17 @@ async function act(op, args, okText) {
 // ---------------------------------------------------------------- cards
 const deg = r => r * 180 / Math.PI;
 const f2 = v => (v == null ? "—" : Number(v).toFixed(2));
+const SKILL_LABELS = { sit_toggle: "坐下／站起", stand_up: "跌倒起身" };
+const POSTURE_LABELS = { limp: "未上力", sitting: "坐著", standing_up: "站起中", standing: "站著",
+  sitting_down: "坐下中", fallen: "跌倒", getting_up: "起身中" };
 function pill(text, cls) { return `<span class="pill ${cls || ""}">${text}</span>`; }
 
 function buildCards() {
   const box = document.getElementById("cards"); box.innerHTML = "";
   desc.ducks.forEach((d, i) => {
     colorOf[d.name] = COLORS[i % COLORS.length];
-    const opts = desc.maneuvers.map(m => `<option value="${m.name}">${m.label}</option>`).join("");
+    const opts = desc.maneuvers.filter(m => d.can_strafe || !m.name.startsWith("lateral"))
+      .map(m => `<option value="${m.name}">${m.label}</option>`).join("");
     const el = document.createElement("div");
     el.className = "card"; el.id = `card-${d.name}`; el.style.setProperty("--c", colorOf[d.name].ink);
     el.innerHTML = `
@@ -134,6 +138,7 @@ function buildCards() {
         <button data-a="reset">回起始姿態</button>
         <button data-a="correct">地圖校正</button>
       </div>
+      <div class="row" data-k="skills" style="margin-top:6px"></div>
       <div class="row" style="margin-top:6px">
         <select data-k="man">${opts}</select><button data-a="maneuver">執行測試動作</button>
       </div>
@@ -152,6 +157,10 @@ async function onCardAction(name, ev) {
   if (a === "arm") { toast(`${name}：啟動中…（請確認現場已清空）`); await act("arm", { duck: name }, `${name} 已啟動`); }
   if (a === "stop") await act("stop", { duck: name }, `${name} 已停止`);
   if (a === "select") { selected = selected === name ? null : name; updateCards(); }
+  if (a === "skill") {
+    const label = ev.target.textContent;
+    await act("skill", { duck: name, name: ev.target.dataset.skill }, `${name}：${label} 已開始`);
+  }
   if (a === "src-real" || a === "src-sim") {
     const source = a === "src-real" ? "real" : "sim";
     const d = snap && snap.ducks.find(d => d.name === name);
@@ -212,11 +221,19 @@ function updateCards() {
     card.querySelector("[data-k=pose]").textContent =
       `x ${f2(p.x)} m   y ${f2(p.y)} m   θ ${deg(p.theta).toFixed(1)}°`;
     const yesno = v => (v === true ? "是" : v === false ? "否" : "—");
+    const skills = (s.skills || []).filter(k => SKILL_LABELS[k]);
+    const sk = card.querySelector("[data-k=skills]"), key = skills.join(",");
+    if (sk.dataset.key !== key) {
+      sk.dataset.key = key;
+      sk.innerHTML = skills.map(k => `<button data-a="skill" data-skill="${k}">${SKILL_LABELS[k]}</button>`).join("");
+    }
     const cv = s.current_velocity;
     card.querySelector("[data-k=grid]").innerHTML = [
       ["輸入就緒", yesno(c.armed)], ["控制權", yesno(d.owns_control)], ["控制來源", c.control_owner ?? c.human_owner ?? "—"],
       ["健康", yesno(s.healthy)], ["運動啟用", yesno(s.motion_enabled)], ["跌倒", yesno(s.fallen)],
-      ["電量", s.battery_percent != null ? s.battery_percent + "%" : "—"],
+      ...(s.posture ? [["姿勢", POSTURE_LABELS[s.posture] || s.posture]] : []),
+      ["電量", s.battery_percent != null ? Math.round(s.battery_percent) + "%"
+        : s.battery_volts != null ? s.battery_volts.toFixed(2) + " V" : "—"],
       ["status 頻率", d.status_hz ? d.status_hz.toFixed(1) + " Hz" : "—"],
       ["速度回報", cv ? cv.map(v => v.toFixed(2)).join(", ") : "—"],
     ].map(([k, v]) => `<div><span>${k}</span> ${v}</div>`).join("");
@@ -360,8 +377,11 @@ setInterval(() => {
   if (!selected || !desc) return;
   const d = desc.ducks.find(d => d.name === selected), k = speedEl.value / 100;
   const ax = (keys.has("w") ? 1 : 0) - (keys.has("s") ? 1 : 0);
-  const ay = (keys.has("a") ? 1 : 0) - (keys.has("d") ? 1 : 0);
-  const aw = (keys.has("q") ? 1 : 0) - (keys.has("e") ? 1 : 0);
+  const ad = (keys.has("a") ? 1 : 0) - (keys.has("d") ? 1 : 0);
+  const qe = (keys.has("q") ? 1 : 0) - (keys.has("e") ? 1 : 0);
+  // ducks that cannot strafe (in-house): A/D turn, like Q/E
+  const ay = d.can_strafe ? ad : 0;
+  const aw = d.can_strafe ? qe : Math.max(-1, Math.min(1, ad + qe));
   const moving = ax || ay || aw;
   if (moving || wasMoving) send("teleop", { duck: selected, vx: ax * d.linear_speed * k, vy: ay * d.linear_speed * k, omega: aw * d.turn_speed * k });
   wasMoving = !!moving;
