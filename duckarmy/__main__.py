@@ -53,6 +53,7 @@ async def cmd_serve(args) -> None:
     web = WebServer(fleet)
     await web.start(cfg.web.host, cfg.web.port)
     print(f"主控台：http://{cfg.web.host}:{cfg.web.port}   紀錄檔：{recorder.session_path}")
+    print(f"點位檔：{cfg.waypoints_path}（{len(fleet.waypoints.all())} 個點位）")
     try:
         await _forever()
     finally:

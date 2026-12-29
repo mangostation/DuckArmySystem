@@ -16,6 +16,7 @@ from ..driver import DriverError
 from ..fleet import Fleet, FleetError
 from ..geometry import Pose
 from ..protocol import BodyVelocity
+from ..waypoints import WaypointError
 
 STATIC = Path(__file__).parent / "static"
 SNAPSHOT_PERIOD = 0.1
@@ -91,7 +92,7 @@ class WebServer:
         try:
             result = await self._op(msg)
             reply = {"type": "reply", "id": rid, "ok": True, "result": result}
-        except (DriverError, FleetError, KeyError, ValueError, TypeError) as exc:
+        except (DriverError, FleetError, WaypointError, KeyError, ValueError, TypeError) as exc:
             reply = {"type": "reply", "id": rid, "ok": False, "error": str(exc)}
         if rid is not None and not ws.closed:
             await ws.send_str(json.dumps(reply, ensure_ascii=False))
@@ -124,6 +125,18 @@ class WebServer:
             return None
         if op == "maneuver":
             return {"run_id": f.start_maneuver(duck, msg["name"])}
+        if op == "wp_add":
+            theta = msg.get("theta")
+            return f.add_waypoint(msg["name"], float(msg["x"]), float(msg["y"]),
+                                  None if theta is None else float(theta))
+        if op == "wp_rename":
+            return f.rename_waypoint(msg["wp"], msg["name"])
+        if op == "wp_delete":
+            f.delete_waypoint(msg["wp"])
+            return None
+        if op == "goto":
+            f.start_goto(duck, msg["wp"])  # "id" is the request id
+            return None
         if op == "measure":
             return f.record_measurement(msg["run_id"], _pose_arg(msg["pose"], degrees=True))
         raise ValueError(f"unknown op {op}")

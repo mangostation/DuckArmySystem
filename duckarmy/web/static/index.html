@@ -47,6 +47,12 @@
   .events { font-size:11px; color:var(--mute); max-height:90px; overflow:auto; margin-top:6px; }
   .run { font-size:12px; background:#f8fafc; border:1px solid var(--line); border-radius:6px; padding:6px; margin-top:6px; }
   .err { color:var(--bad); font-size:12px; }
+  #wpPanel { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
+  #wpList { margin-top:6px; font-size:13px; }
+  .wp { display:flex; align-items:center; gap:8px; padding:3px 0; border-bottom:1px dashed var(--line); }
+  .wp .nm { font-weight:600; min-width:90px; } .wp .xy { font-family:ui-monospace,monospace; font-size:12px; color:var(--mute); }
+  .wp .acts { margin-left:auto; display:flex; gap:6px; }
+  button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   #toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#1d2330; color:#fff;
            padding:8px 14px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; }
 </style>
@@ -66,6 +72,12 @@
       <kbd>空白鍵</kbd> 全體停止，<kbd>Esc</kbd> 停止選中的鴨子。<br>
       校正：按卡片上的「地圖校正」，在地圖上按下位置、拖向鴨子面對的方向後放開。
     </div>
+    <div id="wpPanel">
+      <div class="row"><b>點位</b>
+        <button id="wpAdd" title="在地圖上點一下新增；按住拖曳可設定到達後面對的方向">新增點位</button>
+        <span style="margin-left:auto">前往的鴨子 <select id="wpDuck"></select></span></div>
+      <div id="wpList"><span class="hint">還沒有點位：按「新增點位」後在地圖上點一下。</span></div>
+    </div>
   </section>
   <section id="cards"></section>
 </main>
@@ -76,7 +88,18 @@ const COLORS = [  // each duck: body fill + darker ink for its card border and t
   { body: "#f472b6", ink: "#db2777" }, { body: "#4ade80", ink: "#16a34a" },
   { body: "#c084fc", ink: "#9333ea" },
 ];
-let desc = null, snap = null, selected = null, correcting = null, drag = null;
+let desc = null, snap = null, selected = null, correcting = null, drag = null, addingWp = false, hover = null;
+// Dark crosshair with a white halo: the system "crosshair" cursor can be white, invisible on the white map
+const PICK_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><g stroke-linecap="round">'
+  + '<path d="M16 3v10M16 19v10M3 16h10M19 16h10" stroke="#fff" stroke-width="5"/>'
+  + '<path d="M16 3v10M16 19v10M3 16h10M19 16h10" stroke="#111827" stroke-width="2"/>'
+  + '<circle cx="16" cy="16" r="2.5" fill="#dc2626" stroke="#fff" stroke-width="1.5"/></g></svg>')}") 16 16, crosshair`;
+// ... and a dark arrow, white-edged, for the rest of the time over the map
+const MAP_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
+  + '<path d="M3 2 L3 19 L7.5 14.8 L10.6 21.5 L13.6 20.1 L10.6 13.6 L16.6 13.4 Z" fill="#111827" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>'
+  + '</svg>')}") 3 2, default`;
 const trails = {}, colorOf = {};
 let ws, nextId = 1; const pending = {};
 
@@ -89,15 +112,15 @@ function connect() {
   ws.onclose = () => { document.getElementById("conn").textContent = "與主控端斷線，重連中…"; setTimeout(connect, 1000); };
   ws.onmessage = ev => {
     const m = JSON.parse(ev.data);
-    if (m.type === "describe") { desc = m; buildCards(); }
-    else if (m.type === "snapshot") { snap = m; updateCards(); for (const d of m.ducks) pushTrail(d); }
+    if (m.type === "describe") { desc = m; buildCards(); fillWpDucks(); }
+    else if (m.type === "snapshot") { snap = m; updateCards(); renderWaypoints(); for (const d of m.ducks) pushTrail(d); }
     else if (m.type === "reply" && pending[m.id]) { pending[m.id](m); delete pending[m.id]; }
   };
 }
 function send(op, args = {}) {
   return new Promise(resolve => {
     if (!ws || ws.readyState !== 1) { resolve({ ok: false, error: "未連線主控端" }); return; }
-    const id = nextId++; pending[id] = resolve; ws.send(JSON.stringify({ id, op, ...args }));
+    const id = nextId++; pending[id] = resolve; ws.send(JSON.stringify({ op, ...args, id }));  // id last: an arg can never replace the request id
   });
 }
 async function act(op, args, okText) {
@@ -176,7 +199,7 @@ async function onCardAction(name, ev) {
   }
   if (a === "stop") await act("stop", { duck: name }, `${name} 已停止`);
   if (a === "rest") await act("rest", { duck: name }, `${name} 卸力中：會先坐下，按「啟動」恢復站立`);
-  if (a === "select") { selected = selected === name ? null : name; updateCards(); }
+  if (a === "select") { selected = selected === name ? null : name; updateCards(); if (selected) document.getElementById("wpDuck").value = selected; }
   if (a === "skill") {
     const label = ev.target.textContent, skill = ev.target.dataset.skill;
     if (SKILL_CONFIRM[skill] && !confirm(`${name} 要做「${label}」？動作幅度大，請確認周圍至少 1 m 淨空。`)) return;
@@ -191,7 +214,7 @@ async function onCardAction(name, ev) {
     if (r.ok) trails[name] = [];
   }
   if (a === "reset") await act("reset_pose", { duck: name, pose: null }, `${name} 已回到起始姿態`);
-  if (a === "correct") { correcting = name; toast(`在地圖上按下 ${name} 的實際位置，拖向面對的方向後放開`); }
+  if (a === "correct") { setAdding(false); correcting = name; toast(`在地圖上按下 ${name} 的實際位置，拖向面對的方向後放開`); }
   if (a === "maneuver") await act("maneuver", { duck: name, name: card.querySelector("[data-k=man]").value }, "測試動作開始");
   if (a === "measure") {
     const q = k => parseFloat(card.querySelector(`[data-k=${k}]`).value);
@@ -237,6 +260,7 @@ function updateCards() {
       + (d.trusted ? "" : pill("姿態不可信", "bad"))
       + (d.out_of_bounds ? pill("超出邊界", "bad") : "")
       + (d.maneuver_running ? pill("測試動作中", "warn") : "")
+      + (d.goto ? pill("前往 " + esc(((snap.waypoints || []).find(w => w.id === d.goto) || {}).name || "點位"), "warn") : "")
       + (selected === d.name ? pill("遙控中", "warn") : "");
     const p = d.pose;
     card.querySelector("[data-k=pose]").textContent =
@@ -352,6 +376,7 @@ function draw() {
   for (const d of desc.ducks) { const p = d.start_pose;
     drawDuck(p.x, p.y, p.theta, L, { ghost: true, outline: colorOf[d.name].ink, dash: [3, 3] }); }
   if (!snap) return;
+  drawWaypoints();
   for (const d of snap.ducks) {
     const col = colorOf[d.name].ink, t = trails[d.name] || [];
     ctx.strokeStyle = col; ctx.globalAlpha = 0.35; ctx.lineWidth = 2; ctx.beginPath();
@@ -367,20 +392,111 @@ function draw() {
     ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.fillRect(tx - 3, ty - 12, tw + 6, 16);
     ctx.fillStyle = d.source === "real" ? "#1d2330" : "#6d28d9"; ctx.fillText(label, tx, ty);
   }
+  const picking = addingWp || correcting;
+  canvas.style.cursor = picking ? PICK_CURSOR : MAP_CURSOR;
+  if (picking && hover && !drag) {  // preview where the click will land
+    const [hx, hy] = toPx(hover[0], hover[1]), text = `(${hover[0].toFixed(2)}, ${hover[1].toFixed(2)})`;
+    ctx.beginPath(); ctx.arc(hx, hy, 7, 0, 2 * Math.PI); ctx.lineWidth = 2;
+    ctx.strokeStyle = addingWp ? "#0f766e" : "#2563eb"; ctx.setLineDash([3, 2]); ctx.stroke(); ctx.setLineDash([]);
+    ctx.font = "12px system-ui"; const tw = ctx.measureText(text).width;
+    let tx = hx + 12, ty = hy - 10; if (tx + tw + 4 > w) tx = hx - 12 - tw;
+    ctx.fillStyle = "rgba(17,24,39,.85)"; ctx.fillRect(tx - 4, ty - 12, tw + 8, 17); ctx.fillStyle = "#fff"; ctx.fillText(text, tx, ty);
+  }
   if (drag) { const [x0, y0] = toPx(drag.x0, drag.y0), [x1, y1] = toPx(drag.x1, drag.y1);
-    ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); }
+    ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    if (addingWp) { ctx.beginPath(); ctx.arc(x0, y0, 7, 0, 2 * Math.PI); ctx.stroke(); } }
 }
 
 function evMap(ev) { const r = canvas.getBoundingClientRect(); return toMap(ev.clientX - r.left, ev.clientY - r.top); }
-canvas.addEventListener("mousedown", ev => { if (!correcting) return; const [x, y] = evMap(ev); drag = { x0: x, y0: y, x1: x, y1: y }; });
-canvas.addEventListener("mousemove", ev => { if (!drag) return; const [x, y] = evMap(ev); drag.x1 = x; drag.y1 = y; });
+canvas.addEventListener("mousedown", ev => { if (!correcting && !addingWp) return; const [x, y] = evMap(ev); drag = { x0: x, y0: y, x1: x, y1: y }; });
+canvas.addEventListener("mousemove", ev => { hover = evMap(ev); if (!drag) return; drag.x1 = hover[0]; drag.y1 = hover[1]; });
+canvas.addEventListener("mouseleave", () => { hover = null; });
 window.addEventListener("mouseup", async () => {
+  if (drag && addingWp) { const g = drag; drag = null; await addWaypointAt(g); return; }
   if (!drag || !correcting) return;
   const d = snap.ducks.find(d => d.name === correcting), dx = drag.x1 - drag.x0, dy = drag.y1 - drag.y0;
   const theta = Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : d.pose.theta;
   const name = correcting; correcting = null; const pose = { x: drag.x0, y: drag.y0, theta }; drag = null;
   await act("reset_pose", { duck: name, pose }, `${name} 姿態已校正`);
 });
+
+// ---------------------------------------------------------------- waypoints
+const wpAddBtn = document.getElementById("wpAdd"), wpDuckEl = document.getElementById("wpDuck");
+const esc = t => String(t).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function setAdding(on) {
+  addingWp = on; wpAddBtn.classList.toggle("on", on); wpAddBtn.textContent = on ? "取消新增" : "新增點位";
+  if (on) { correcting = null; toast("在地圖上點一下放點位；按住拖曳可設定到達後面對的方向"); }
+}
+wpAddBtn.onclick = () => setAdding(!addingWp);
+function fillWpDucks() {
+  wpDuckEl.innerHTML = desc.ducks.map(d => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join("");
+  if (selected) wpDuckEl.value = selected;
+}
+async function addWaypointAt(g) {
+  const dx = g.x1 - g.x0, dy = g.y1 - g.y0, theta = Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : null;
+  const names = new Set(((snap && snap.waypoints) || []).map(w => w.name));
+  let n = 1; while (names.has(`P${n}`)) n++;
+  const name = prompt(`點位名稱（x ${g.x0.toFixed(2)}, y ${g.y0.toFixed(2)}${theta == null ? "" : `, 朝向 ${deg(theta).toFixed(0)}°`}）`, `P${n}`);
+  if (name === null) return;  // cancelled: stay in add mode for another try
+  const r = await act("wp_add", { name, x: g.x0, y: g.y0, theta }, `已新增點位「${name.trim()}」`);
+  if (r.ok) setAdding(false);
+}
+function goingTo(id) { return ((snap && snap.ducks) || []).filter(d => d.goto === id).map(d => d.name); }
+function renderWaypoints() {
+  const list = document.getElementById("wpList"), wps = snap.waypoints || [];
+  const key = JSON.stringify([wps, snap.ducks.map(d => d.goto)]);
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  if (!wps.length) { list.innerHTML = `<span class="hint">還沒有點位：按「新增點位」後在地圖上點一下。</span>`; return; }
+  list.innerHTML = wps.map(w => {
+    const busy = goingTo(w.id);
+    return `<div class="wp" data-id="${w.id}"><span class="nm">${esc(w.name)}</span>
+      <span class="xy">(${w.x.toFixed(2)}, ${w.y.toFixed(2)}${w.theta == null ? "" : `, ${deg(w.theta).toFixed(0)}°`})</span>
+      ${busy.length ? pill(`${esc(busy.join("、"))} 前往中`, "warn") : ""}
+      <span class="acts"><button class="primary" data-w="goto">前往</button><button data-w="rename">改名</button>
+      <button class="danger" data-w="delete">刪除</button></span></div>`;
+  }).join("");
+}
+document.getElementById("wpList").addEventListener("click", async ev => {
+  const a = ev.target.dataset && ev.target.dataset.w; if (!a) return;
+  const id = ev.target.closest(".wp").dataset.id, w = snap.waypoints.find(w => w.id === id); if (!w) return;
+  if (a === "goto") {
+    const duck = wpDuckEl.value;
+    await act("goto", { duck, wp: id }, `${duck} 前往「${w.name}」（按 WASD、Esc 或停止可中斷）`);
+  }
+  if (a === "rename") {
+    const name = prompt(`「${w.name}」改名為`, w.name);
+    if (name !== null && name.trim() !== w.name) await act("wp_rename", { wp: id, name }, `已改名為「${name.trim()}」`);
+  }
+  if (a === "delete" && confirm(`刪除點位「${w.name}」？`)) await act("wp_delete", { wp: id }, `已刪除「${w.name}」`);
+});
+function drawWaypoints() {
+  ctx.font = "12px system-ui";
+  for (const w of snap.waypoints || []) {
+    const [x, y] = toPx(w.x, w.y);
+    if (w.theta != null) {  // arrival heading
+      const [hx, hy] = toPx(w.x + 0.12 * Math.cos(w.theta), w.y + 0.12 * Math.sin(w.theta));
+      ctx.strokeStyle = "#0f766e"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(hx, hy); ctx.stroke();
+      const a = Math.atan2(hy - y, hx - x); ctx.beginPath(); ctx.moveTo(hx, hy);
+      ctx.lineTo(hx - 7 * Math.cos(a - 0.5), hy - 7 * Math.sin(a - 0.5)); ctx.lineTo(hx - 7 * Math.cos(a + 0.5), hy - 7 * Math.sin(a + 0.5));
+      ctx.closePath(); ctx.fillStyle = "#0f766e"; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI); ctx.fillStyle = "#14b8a6"; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = "#0f766e"; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x - 3, y); ctx.lineTo(x + 3, y); ctx.moveTo(x, y - 3); ctx.lineTo(x, y + 3);
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#fff"; ctx.stroke();
+    const tw = ctx.measureText(w.name).width; let tx = x + 9, ty = y + 16;
+    if (tx + tw + 4 > canvas.clientWidth) tx = x - 9 - tw;
+    ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.fillRect(tx - 3, ty - 12, tw + 6, 16);
+    ctx.fillStyle = "#0f766e"; ctx.fillText(w.name, tx, ty);
+  }
+  for (const d of snap.ducks) {  // dashed line from each duck to the point it is walking to
+    const w = d.goto && (snap.waypoints || []).find(w => w.id === d.goto); if (!w) continue;
+    const [x0, y0] = toPx(d.pose.x, d.pose.y), [x1, y1] = toPx(w.x, w.y);
+    ctx.strokeStyle = colorOf[d.name].ink; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
 
 // ---------------------------------------------------------------- teleop
 const keys = new Set(); let wasMoving = false;

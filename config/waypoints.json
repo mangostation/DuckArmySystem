@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "waypoints": [
+    {
+      "id": "456280",
+      "name": "P1",
+      "x": 0.49,
+      "y": 1.528,
+      "theta_deg": null
+    }
+  ]
+}

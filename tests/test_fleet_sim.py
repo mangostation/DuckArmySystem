@@ -398,3 +398,67 @@ async def test_rest_releases_motors_and_arm_stands_back_up():
         await drive(rig.fleet, "d0", BodyVelocity(vx=0.2), 0.8)
         await asyncio.sleep(0.4)
         assert d.pose.y > 0.55
+
+
+@run_async
+async def test_goto_walks_to_a_waypoint_and_operator_can_take_over():
+    async with Rig([(0.5, 0.5, 90)], linear_speed=0.3, turn_speed=1.0) as rig:
+        f, d = rig.fleet, rig.drv()
+        wp = f.add_waypoint("目標", 1.2, 0.9, 0.0)  # behind-right of the duck, arrive facing +x
+        with pytest.raises(FleetError):  # not armed yet
+            f.start_goto("d0", wp["id"])
+        await f.arm("d0")
+        f.start_goto("d0", wp["id"])
+        assert f.snapshot()["ducks"][0]["goto"] == wp["id"]
+        with pytest.raises(FleetError):  # cannot delete a point a duck is walking to
+            f.delete_waypoint(wp["id"])
+        await wait_until(lambda: "d0" not in f._gotos, timeout=20)
+        p = d.pose
+        assert math.hypot(p.x - 1.2, p.y - 0.9) < 0.08
+        assert abs(math.degrees(p.theta)) < 12
+        assert any("已到達" in t for _, t in d.events)
+
+        # going back, then pressing a key cancels Go To
+        back = f.add_waypoint("回去", 0.5, 0.5)
+        f.start_goto("d0", back["id"])
+        await asyncio.sleep(0.5)
+        f.teleop("d0", BodyVelocity(vx=0.1))
+        await wait_until(lambda: "d0" not in f._gotos)
+        assert any("已中止" in t for _, t in d.events)
+        f.delete_waypoint(back["id"])
+        assert [w["name"] for w in f.snapshot()["waypoints"]] == ["目標"]
+
+
+@run_async
+async def test_web_waypoint_ops_round_trip():
+    """Through the web socket, like the page: add, go to, rename, delete."""
+    import aiohttp
+    from duckarmy.web.server import WebServer
+    async with Rig([(0.5, 0.5, 90)], linear_speed=0.3, turn_speed=1.0) as rig:
+        web_srv = WebServer(rig.fleet)
+        port = free_port()
+        await web_srv.start("127.0.0.1", port)
+        try:
+            async with aiohttp.ClientSession() as http, http.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
+                n = 0
+
+                async def op(**m):
+                    nonlocal n
+                    n += 1
+                    await ws.send_json({**m, "id": n})
+                    while True:
+                        r = await ws.receive_json()
+                        if r.get("type") == "reply" and r["id"] == n:
+                            return r
+
+                r = await op(op="wp_add", name="A", x=0.5, y=0.9, theta=None)
+                assert r["ok"], r
+                wp = r["result"]["id"]
+                assert (await op(op="arm", duck="d0"))["ok"]
+                assert (await op(op="goto", duck="d0", wp=wp))["ok"]
+                await wait_until(lambda: "d0" not in rig.fleet._gotos, timeout=10)
+                assert (await op(op="wp_rename", wp=wp, name="B"))["result"]["name"] == "B"
+                assert (await op(op="wp_delete", wp=wp))["ok"]
+                assert rig.fleet.snapshot()["waypoints"] == []
+        finally:
+            await web_srv.stop()

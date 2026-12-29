@@ -101,6 +101,9 @@ class SystemConfig:
     web: WebConfig
     ducks: list[DuckConfig] = field(default_factory=list)
     log_dir: Path = Path("logs")
+    # Waypoints file (JSON); None keeps them in memory only. load_config resolves a relative
+    # waypoints_file against the config file's folder, so real.toml and sim.toml share one file.
+    waypoints_path: Path | None = None
 
     def duck(self, name: str) -> DuckConfig:
         for d in self.ducks:
@@ -153,11 +156,16 @@ def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
     log_dir = Path(data.get("log_dir", "logs"))
     if base_dir is not None and not log_dir.is_absolute():
         log_dir = base_dir / log_dir
-    return SystemConfig(arena=arena, web=web, ducks=ducks, log_dir=log_dir)
+    wp = data.get("waypoints_file")
+    return SystemConfig(arena=arena, web=web, ducks=ducks, log_dir=log_dir,
+                        waypoints_path=Path(wp) if wp else None)
 
 
 def load_config(path: str | Path) -> SystemConfig:
     path = Path(path)
     with path.open("rb") as f:
         data = tomllib.load(f)
-    return parse_config(data)  # relative log_dir resolves against the working directory
+    cfg = parse_config(data)  # relative log_dir resolves against the working directory
+    wp = cfg.waypoints_path or Path("waypoints.json")
+    cfg.waypoints_path = wp if wp.is_absolute() else path.parent / wp
+    return cfg

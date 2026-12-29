@@ -1,4 +1,4 @@
-"""All Ducks together: Stop All, the Arena Boundary, and Test Maneuver bookkeeping."""
+"""All Ducks together: Stop All, the Arena Boundary, Test Maneuvers, Waypoints and Go To."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import uuid
 from .config import SystemConfig
 from .driver import DriverError, DuckDriver
 from .geometry import Pose, body_to_map, wrap_angle
+from .goto import run_goto
 from .maneuvers import MANEUVERS, run_maneuver
 from .protocol import BodyVelocity
 from .recorder import NullRecorder, Recorder
 from .sim import SimDuck
+from .waypoints import WaypointError, WaypointStore
 
 
 class FleetError(Exception):
@@ -21,8 +23,10 @@ class FleetError(Exception):
 
 class Fleet:
     def __init__(self, cfg: SystemConfig, recorder: Recorder | None = None,
-                 sim_realistic: bool = True):
+                 sim_realistic: bool = True, waypoints: WaypointStore | None = None):
         self.cfg = cfg
+        self.waypoints = waypoints or WaypointStore(
+            cfg.waypoints_path, inside=cfg.arena.inside_boundary)
         self.sim_realistic = sim_realistic
         self.sims: dict[str, SimDuck] = {}  # each duck's built-in Simulated Duck
         self.recorder = recorder or NullRecorder()
@@ -34,6 +38,7 @@ class Fleet:
             self.drivers[dc.name] = drv
         self._out_of_bounds = {name: False for name in self.drivers}
         self._maneuvers: dict[str, asyncio.Task] = {}
+        self._gotos: dict[str, tuple[asyncio.Task, str]] = {}  # duck -> (task, waypoint id)
         self.runs: dict[str, dict] = {}  # run_id -> maneuver result (+ measurement)
         self.last_run: dict[str, str] = {}  # duck -> run_id
         self._tasks: list[asyncio.Task] = []
@@ -79,12 +84,12 @@ class Fleet:
         await self.driver(name).arm()
 
     async def stop(self, name: str) -> bool:
-        await self._cancel_maneuver(name)
+        await self._cancel_jobs(name)
         return await self.driver(name).stop()
 
     async def stop_all(self) -> dict[str, bool]:
-        for name in list(self._maneuvers):
-            await self._cancel_maneuver(name)
+        for name in {*self._maneuvers, *self._gotos}:
+            await self._cancel_jobs(name)
         names = list(self.drivers)
         results = await asyncio.gather(*(self.drivers[n].stop() for n in names),
                                        return_exceptions=True)
@@ -94,25 +99,26 @@ class Fleet:
         drv = self.driver(name)
         if name in self._maneuvers:
             raise FleetError("測試動作執行中，遙控已停用")
+        if name in self._gotos and (cmd.vx or cmd.vy or cmd.omega):
+            # the operator takes over: driving by hand cancels Go To
+            self._gotos[name][0].cancel()
         drv.set_command(cmd)
 
     async def set_source(self, name: str, source: str) -> None:
         """Switch a duck between real and virtual. The virtual duck restarts at the Start Pose."""
         drv = self.driver(name)
-        if name in self._maneuvers:
-            raise FleetError("測試動作執行中，請先停止")
+        self._check_idle(name)
         if source == "sim" and drv.source != "sim":
             self.sims[name].reset(drv.cfg.start_pose)
         await drv.set_source(source)
         self._out_of_bounds[name] = False
 
     async def skill(self, name: str, skill: str) -> dict:
-        if name in self._maneuvers:
-            raise FleetError("測試動作執行中，請先停止")
+        self._check_idle(name)
         return await self.driver(name).skill(skill)
 
     async def rest(self, name: str) -> None:
-        await self._cancel_maneuver(name)
+        await self._cancel_jobs(name)
         await self.driver(name).rest()
 
     def reset_pose(self, name: str, pose: Pose | None = None) -> None:
@@ -126,8 +132,7 @@ class Fleet:
         drv = self.driver(name)
         if maneuver not in MANEUVERS:
             raise FleetError(f"未知的測試動作：{maneuver}")
-        if name in self._maneuvers:
-            raise FleetError("已有測試動作在執行")
+        self._check_idle(name)
         if not drv.can_move:
             raise FleetError("尚未啟動，無法執行測試動作")
         run_id = uuid.uuid4().hex[:8]
@@ -155,11 +160,59 @@ class Fleet:
         self.recorder.calibration({"kind": "maneuver", **result})
         drv.event("測試動作完成，請量測實際終點")
 
-    async def _cancel_maneuver(self, name: str) -> None:
-        task = self._maneuvers.get(name)
-        if task is not None:
+    async def _cancel_jobs(self, name: str) -> None:
+        """Cancel this duck's running Test Maneuver or Go To and wait until it has let go."""
+        tasks = [t for t in (self._maneuvers.get(name), self._gotos.get(name, (None,))[0]) if t]
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _check_idle(self, name: str) -> None:
+        if name in self._maneuvers:
+            raise FleetError("測試動作執行中，請先停止")
+        if name in self._gotos:
+            raise FleetError("正在前往點位，請先停止")
+
+    # ------------------------------------------------------------------ waypoints / go to
+    def add_waypoint(self, name: str, x: float, y: float, theta: float | None = None) -> dict:
+        return self.waypoints.add(name, x, y, theta).to_dict()
+
+    def rename_waypoint(self, wp_id: str, name: str) -> dict:
+        return self.waypoints.rename(wp_id, name).to_dict()
+
+    def delete_waypoint(self, wp_id: str) -> None:
+        busy = [d for d, (_, target) in self._gotos.items() if target == wp_id]
+        if busy:
+            raise FleetError(f"{'、'.join(busy)} 正在前往這個點位，請先停止")
+        self.waypoints.delete(wp_id)
+
+    def start_goto(self, name: str, wp_id: str) -> None:
+        drv = self.driver(name)
+        wp = self.waypoints.get(wp_id)
+        self._check_idle(name)
+        if not drv.can_move:
+            raise FleetError("尚未啟動，無法前往")
+        if not drv.estimator.trusted:
+            raise FleetError("姿態不可信，請先校正再前往")
+        task = asyncio.create_task(self._goto(name, wp))
+        self._gotos[name] = (task, wp.id)
+
+    async def _goto(self, name: str, wp) -> None:
+        drv = self.drivers[name]
+        drv.event(f"前往點位：{wp.name}")
+        try:
+            result = await run_goto(drv, wp)
+        except asyncio.CancelledError:
+            drv.event(f"前往 {wp.name} 已中止")
+            raise
+        except DriverError as exc:
+            drv.event(f"前往 {wp.name} 失敗：{exc}")
+            return
+        finally:
+            drv.clear_command()
+            self._gotos.pop(name, None)
+        drv.event(f"已到達 {wp.name}（推算誤差 {result['error_m'] * 100:.1f} cm）")
+        self.recorder.calibration({"kind": "goto", "duck": name, **result})
 
     def record_measurement(self, run_id: str, measured: Pose) -> dict:
         """Store the tape-measured end pose and the dead-reckoning error against it."""
@@ -211,10 +264,11 @@ class Fleet:
             snap = drv.snapshot()
             snap["out_of_bounds"] = self._out_of_bounds[name]
             snap["maneuver_running"] = name in self._maneuvers
+            snap["goto"] = self._gotos[name][1] if name in self._gotos else None
             rid = self.last_run.get(name)
             snap["last_run"] = self.runs.get(rid) if rid else None
             ducks.append(snap)
-        return {"ducks": ducks}
+        return {"ducks": ducks, "waypoints": [w.to_dict() for w in self.waypoints.all()]}
 
     def describe(self) -> dict:
         a = self.cfg.arena
