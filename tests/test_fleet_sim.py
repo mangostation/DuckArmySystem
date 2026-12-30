@@ -351,6 +351,24 @@ async def test_inhouse_duck_follows_its_api_spec():
 
 
 @run_async
+async def test_arm_refuses_speeds_over_the_ducks_own_limits():
+    """lease.limits caps set_speed: Arm says so up front instead of standing up and failing."""
+    cfg = _cfg([{"name": "ih", "model": "inhouse", "start_pose": [1.0, 0.5, 90],
+                 "linear_speed": 0.6, "turn_speed": 0.6}])  # the sim duck allows 0.20 m/s
+    fleet = Fleet(cfg, sim_realistic=False)
+    await fleet.start()
+    drv = fleet.drivers["ih"]
+    try:
+        await wait_until(lambda: drv.online and drv.status.get("posture") == "limp")
+        assert drv.limits["max_linear_speed"] == pytest.approx(0.20)
+        with pytest.raises((DriverError, FleetError), match="max_linear_speed|上限"):
+            await fleet.arm("ih")
+        assert drv.status.get("posture") == "limp"  # never asked to stand up
+    finally:
+        await fleet.close()
+
+
+@run_async
 async def test_wonderduck_skill_goes_through_its_button():
     """Current firmware has no sit_toggle action: the skill runs via the button bound to it."""
     async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
@@ -471,10 +489,11 @@ async def test_mouth_opens_while_held_and_closes_by_itself():
         sent = []
         d.recorder.log = lambda duck, direction, msg: sent.append(msg) if msg.get("type") == "input" else None
         rig.fleet.mouth("d0", 1)
-        await asyncio.sleep(0.2)
-        assert sent and sent[-1]["left_trigger"] == 1
-        await asyncio.sleep(d.MOUTH_TTL + 0.2)  # the page stopped re-sending: closes
-        assert sent[-1]["left_trigger"] == 0
+        await wait_until(lambda: sent and sent[-1]["left_trigger"] == 1, 2)
+        opened = asyncio.get_running_loop().time()
+        # the page stopped re-sending: closes by itself, not before the TTL
+        await wait_until(lambda: sent[-1]["left_trigger"] == 0, d.MOUTH_TTL + 2)
+        assert asyncio.get_running_loop().time() - opened >= d.MOUTH_TTL - 0.25
         assert d.last_error is None  # the device takes it (sim is strict about input fields)
         d.cfg.model = "inhouse"
         with pytest.raises(DriverError):

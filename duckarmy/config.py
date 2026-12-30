@@ -17,6 +17,8 @@ from .netfind import normalize_mac
 DUCK_MODELS = ("wonderduck", "inhouse", "sim")
 YAW_SOURCES = ("imu_quat", "velocity")
 MAX_LINEAR_SPEED = {"studio": 0.40, "doc": 0.30}  # m/s: Studio clamps to 0.40, the doc says 0.30
+# In-house ducks report their own limits in lease.limits; the driver checks against those at Arm
+MAX_LINEAR_SPEED_INHOUSE = 1.0
 
 
 @dataclass
@@ -144,7 +146,7 @@ def parse_config(data: dict, base_dir: Path | None = None) -> SystemConfig:
             raise ValueError(f"duck {duck.name}: firmware must be studio or doc")
         if duck.yaw_source not in YAW_SOURCES:
             raise ValueError(f"duck {duck.name}: yaw_source must be one of {YAW_SOURCES}")
-        max_lin = MAX_LINEAR_SPEED[duck.firmware]
+        max_lin = MAX_LINEAR_SPEED_INHOUSE if duck.model == "inhouse" else MAX_LINEAR_SPEED[duck.firmware]
         if not (0 < duck.linear_speed <= max_lin and 0 < duck.turn_speed <= 1.0):
             raise ValueError(f"duck {duck.name}: linear_speed (0,{max_lin:.2f}], turn_speed (0,1.00]")
         if not arena.inside_boundary(duck.start_pose.x, duck.start_pose.y):

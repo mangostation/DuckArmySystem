@@ -35,13 +35,24 @@ yaw_source = "imu_quat"    # 若確認四元數來自頭部且無法補償，改
 center_head_on_arm = false # 目前韌體沒有 center_head（只有舊版文件有），firmware = "studio" 時不會送
 firmware = "studio"        # 照 WonderDuck Studio 的實際協議（ADR 0003）；舊版接口文件填 "doc"
 
-# 兩隻自研鴨子還在組裝：先不填 host，只能用虛擬鴨子。組裝好後填入固定 IP（和 port），
-# 就能在主控台上切換成實機。
+# 自研鴨子照 docs/inhouse-duck-api.md 實作 ws://<IP>:8081/control。
+# 跟 wd1 一樣用 MAC 找 IP，經 Windows 埠轉發 127.0.0.1:28082 連過去（每隻鴨子一個監聽埠）。
 [[duck]]
 name = "ih1"
 model = "inhouse"
+mac = "98:fe:54:43:51:e6"
+via_portproxy = true
+host = "127.0.0.1"         # 埠轉發的監聽位址
+port = 28082               # 埠轉發的監聽埠（wd1 用 28081）
+device_port = 8081         # 鴨子本身的控制埠
 start_pose = [1.0, 0.4, 90]
-# host = "192.168.137.x"
+linear_speed = 0.60        # m/s；鴨子 lease.limits 的 max_linear_speed 要 ≥ 這個值，否則啟動時會擋下
+turn_speed = 0.60          # rad/s（上限 1.00）
+# ---- 待實測校準 ----
+turn_stick_sign = -1.0     # 規格：right_x > 0 = 往右轉
+velocity_scale = [1.0, 1.0, 1.0]
+
+# 第二隻自研鴨子還在組裝：先不填，只能用虛擬鴨子。
 
 [[duck]]
 name = "ih2"

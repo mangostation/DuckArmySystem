@@ -56,6 +56,7 @@ class DuckDriver:
         self.recorder = recorder or NullRecorder()
         self.estimator = DeadReckoner(cfg.start_pose, cfg.yaw_source, cfg.velocity_scale)
         self.controls: dict = {}
+        self.limits: dict = {}  # lease.limits: max_linear_speed / max_turn_speed, if the duck sends them
         self.status: dict = {}
         self.link = "connecting"  # connecting | online | lost
         self.ever_online = False
@@ -243,6 +244,8 @@ class DuckDriver:
         kind = msg.get("type")
         if not (kind == "error" and msg.get("message") == self.last_error):
             self.recorder.log(self.name, "rx", msg)
+        if kind == "lease":
+            self.limits = dict(msg["limits"]) if isinstance(msg.get("limits"), dict) else {}
         if kind in ("lease", "controls") and isinstance(msg.get("controls"), dict):
             self.controls = dict(msg["controls"])
         elif kind == "status" and isinstance(msg.get("status"), dict):
@@ -365,6 +368,13 @@ class DuckDriver:
             raise DriverError(self.status.get("health_reason") or "設備未通過健康檢查")
         if self.status.get("rest_phase") == "resting":
             raise DriverError("正在卸力，請等它完成再啟動")
+        # Check before standing up: a set_speed over the duck's limits is rejected after the fact
+        for key, limit_key, unit in (("linear_speed", "max_linear_speed", "m/s"),
+                                     ("turn_speed", "max_turn_speed", "rad/s")):
+            limit = self.limits.get(limit_key)
+            if isinstance(limit, (int, float)) and getattr(self.cfg, key) > limit + 1e-9:
+                raise DriverError(f"設定的 {key} {getattr(self.cfg, key):.2f} {unit} 超過鴨子回報的上限 "
+                                  f"{limit:.2f}，請改設定檔或鴨子韌體的上限")
         if not self.device_can_move:  # already standing and ready: only the latch needs clearing
             await self._wait_until(lambda: self.controls.get("armed") is True, 5, "輸入通道就緒")
             res = await self._action("manual_prepare_drive", 10)
