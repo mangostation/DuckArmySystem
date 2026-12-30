@@ -172,6 +172,7 @@ function buildCards() {
         <button class="primary" data-a="arm">啟動</button>
         <button class="danger" data-a="stop">停止</button>
         ${d.can_rest ? `<button data-a="rest" title="先坐下，再關閉所有馬達扭力；按「啟動」恢復站立">馬達卸力</button>` : ""}
+        ${d.can_mouth ? `<button data-mouth="1" title="按住張嘴，放開閉嘴（同 Studio 的嘴部開合）">張嘴（按住）</button>` : ""}
         <button data-a="select">選為遙控</button>
         <button data-a="reset">回起始姿態</button>
         <button data-a="correct">地圖校正</button>
@@ -497,6 +498,24 @@ function drawWaypoints() {
     ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.setLineDash([]);
   }
 }
+
+// ---------------------------------------------------------------- mouth (hold to open)
+let mouthDuck = null;
+function mouthRelease() {
+  if (!mouthDuck) return;
+  const name = mouthDuck; mouthDuck = null;
+  document.querySelectorAll("[data-mouth].on").forEach(b => b.classList.remove("on"));
+  send("mouth", { duck: name, open: 0 });
+}
+document.getElementById("cards").addEventListener("pointerdown", ev => {
+  const b = ev.target.closest && ev.target.closest("[data-mouth]"); if (!b) return;
+  ev.preventDefault();
+  mouthDuck = b.closest(".card").id.replace(/^card-/, ""); b.classList.add("on");
+  act("mouth", { duck: mouthDuck, open: 1 });
+});
+window.addEventListener("pointerup", mouthRelease);
+window.addEventListener("blur", mouthRelease);
+setInterval(() => { if (mouthDuck) send("mouth", { duck: mouthDuck, open: 1 }); }, 200);  // keep it open while held
 
 // ---------------------------------------------------------------- teleop
 const keys = new Set(); let wasMoving = false;

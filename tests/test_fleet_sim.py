@@ -462,3 +462,20 @@ async def test_web_waypoint_ops_round_trip():
                 assert rig.fleet.snapshot()["waypoints"] == []
         finally:
             await web_srv.stop()
+
+
+@run_async
+async def test_mouth_opens_while_held_and_closes_by_itself():
+    async with Rig([(1.0, 0.5, 90)], firmware="studio") as rig:
+        d = rig.drv()
+        sent = []
+        d.recorder.log = lambda duck, direction, msg: sent.append(msg) if msg.get("type") == "input" else None
+        rig.fleet.mouth("d0", 1)
+        await asyncio.sleep(0.2)
+        assert sent and sent[-1]["left_trigger"] == 1
+        await asyncio.sleep(d.MOUTH_TTL + 0.2)  # the page stopped re-sending: closes
+        assert sent[-1]["left_trigger"] == 0
+        assert d.last_error is None  # the device takes it (sim is strict about input fields)
+        d.cfg.model = "inhouse"
+        with pytest.raises(DriverError):
+            rig.fleet.mouth("d0", 1)

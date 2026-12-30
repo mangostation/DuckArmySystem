@@ -79,7 +79,9 @@ class DuckDriver:
         self._action_lock = asyncio.Lock()  # without request_id, actions must go one at a time
         self._cmd: BodyVelocity = ZERO
         self._cmd_deadline = 0.0
-        self._last_logged_sticks: Sticks | None = None
+        self._last_logged_sticks: tuple | None = None
+        self._mouth = 0.0  # WonderDuck mouth opening (left_trigger), held for MOUTH_TTL
+        self._mouth_deadline = 0.0
         self._status_times: deque[float] = deque(maxlen=100)
 
     # ------------------------------------------------------------------ helpers
@@ -277,12 +279,13 @@ class DuckDriver:
         next_t = self._now()
         while True:
             sticks = self._current_sticks()
+            mouth = self._mouth if self._now() <= self._mouth_deadline else 0.0
             self._seq += 1
-            msg = input_msg(self._seq, sticks, firmware=self.cfg.firmware)
+            msg = input_msg(self._seq, sticks, firmware=self.cfg.firmware, mouth=mouth)
             await asyncio.wait_for(ws.send(json.dumps(msg)), 0.1)
-            if sticks != self._last_logged_sticks:  # log changes only, not every heartbeat
+            if (sticks, mouth) != self._last_logged_sticks:  # log changes only, not every heartbeat
                 self.recorder.log(self.name, "tx", msg)
-                self._last_logged_sticks = sticks
+                self._last_logged_sticks = (sticks, mouth)
             next_t += self.INPUT_PERIOD
             now = self._now()
             if now - next_t > 3 * self.INPUT_PERIOD:
@@ -416,6 +419,7 @@ class DuckDriver:
         """Latch, zero the command and send the device-level stop. Returns whether it was accepted."""
         self.halted = True
         self.clear_command()
+        self._mouth_deadline = 0.0  # close the mouth too
         if not self.online:
             self.event("停止：未連線，請現場確認")
             return False
@@ -471,6 +475,21 @@ class DuckDriver:
         )
         self._cmd_deadline = self._now() + (self.COMMAND_TTL if ttl is None else ttl)
 
+    MOUTH_TTL = 0.5  # s: the page re-sends while the button is held; a lost page closes the mouth
+
+    @property
+    def can_mouth(self) -> bool:
+        return self.cfg.model != "inhouse"  # in-house ducks have no mouth (docs/inhouse-duck-api.md)
+
+    def set_mouth(self, opening: float) -> None:
+        """Open the mouth (0..1) while this keeps being called; it closes MOUTH_TTL after the last call."""
+        if not self.can_mouth:
+            raise DriverError("這隻鴨子沒有嘴部控制")
+        if not self.online:
+            raise DriverError("未連線")
+        self._mouth = max(0.0, min(1.0, float(opening)))
+        self._mouth_deadline = self._now() + self.MOUTH_TTL if self._mouth > 0 else 0.0
+
     def clear_command(self) -> None:
         self._cmd = ZERO
         self._cmd_deadline = 0.0
@@ -499,6 +518,7 @@ class DuckDriver:
             "source": self.source,
             "has_real": self.cfg.has_real,
             "can_rest": self.can_rest,
+            "can_mouth": self.can_mouth,
             "skills": self.available_skills,
             "link": self.link,
             "can_move": self.can_move,

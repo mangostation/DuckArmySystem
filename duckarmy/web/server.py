@@ -112,6 +112,9 @@ class WebServer:
             f.teleop(duck, BodyVelocity(float(msg.get("vx", 0)), float(msg.get("vy", 0)),
                                         float(msg.get("omega", 0))))
             return None
+        if op == "mouth":
+            f.mouth(duck, float(msg.get("open", 0)))
+            return None
         if op == "rest":
             await f.rest(duck)
             return None

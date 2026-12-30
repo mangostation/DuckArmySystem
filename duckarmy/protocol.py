@@ -65,8 +65,11 @@ FIRMWARES = ("studio", "doc")
 
 
 def input_msg(seq: int, sticks: Sticks = NEUTRAL, active: bool = True,
-              firmware: str = "studio") -> dict:
-    """The required fields; "doc" firmware also gets head_stick and an explicit mouth_held."""
+              firmware: str = "studio", mouth: float = 0.0) -> dict:
+    """The required fields; "doc" firmware also gets head_stick and an explicit mouth_held.
+
+    mouth: 0 = closed .. 1 = open. Studio's 嘴部開合 slider drives left_trigger the same way.
+    """
     msg = {
         "type": "input",
         "seq": seq,
@@ -74,14 +77,14 @@ def input_msg(seq: int, sticks: Sticks = NEUTRAL, active: bool = True,
         "left_y": sticks.left_y,
         "right_x": sticks.right_x,
         "right_y": 0,
-        "left_trigger": 0,
+        "left_trigger": mouth,
         "right_trigger": 0,
         "buttons": [],
         "active": active,
     }
     if firmware == "doc":
         msg["head_stick"] = [0, 0]
-        msg["mouth_held"] = False
+        msg["mouth_held"] = mouth > 0.5
     return msg
 
 

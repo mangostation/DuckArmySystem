@@ -117,6 +117,9 @@ class Fleet:
         self._check_idle(name)
         return await self.driver(name).skill(skill)
 
+    def mouth(self, name: str, opening: float) -> None:
+        self.driver(name).set_mouth(opening)
+
     async def rest(self, name: str) -> None:
         await self._cancel_jobs(name)
         await self.driver(name).rest()
@@ -276,7 +279,7 @@ class Fleet:
             "arena": {"width": a.width, "height": a.height, "boundary_margin": a.boundary_margin},
             "maneuvers": [{"name": m.name, "label": m.label} for m in MANEUVERS.values()],
             "ducks": [{"name": d.name, "model": d.model, "start_pose": d.start_pose.to_dict(),
-                       "has_real": d.has_real, "can_strafe": d.can_strafe, "can_rest": d.model != "inhouse",
+                       "has_real": d.has_real, "can_strafe": d.can_strafe, "can_rest": d.model != "inhouse", "can_mouth": d.model != "inhouse",
                        "linear_speed": d.linear_speed, "turn_speed": d.turn_speed}
                       for d in self.cfg.ducks],
         }
